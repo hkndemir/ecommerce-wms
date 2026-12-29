@@ -1,0 +1,602 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  flexRender, getCoreRowModel, useReactTable,
+  type ColumnDef, type ColumnOrderState, type ColumnSizingState, type VisibilityState,
+} from '@tanstack/react-table';
+import {
+  AlertTriangle, ArrowDown, ArrowUp, ChevronDown, ChevronLeft, ChevronRight,
+  ChevronsLeft, ChevronsRight, ChevronUp, Columns3, Download, FilterX, Pin,
+  RefreshCw, RotateCcw, Save, Search, Upload,
+} from 'lucide-react';
+import type {
+  ColumnConfig, FilterState, FilterValue, GridConfig, GridQueryState,
+  MenuButton, MenuContext, Row, Selection, SortState,
+} from './types';
+import { GridMenu } from './GridMenu';
+import { renderCell } from './cells';
+import { ColumnFilter } from './filters';
+import { apiUrl, hasActiveFilters, toRequest, useGridData } from './useGridData';
+import { formatNumber } from './format';
+import { defaultLayout, mergeLayout, type Layout } from './layout';
+
+const PAGE_SIZES = [10, 25, 50, 100];
+const ROW_H = 30;
+const CHK_W = 36;
+
+const alignCls = { left: 'text-left', right: 'text-right', center: 'text-center' } as const;
+
+type Toast = { text: string; tone: 'ok' | 'err' } | null;
+const emptySel = (): Selection => ({ mode: 'ids', ids: new Set() });
+const rowId = (r: Row) => Number(r.id);
+
+/** Loads the user's persisted layout from the server before mounting the grid state. */
+export function DataGrid({ config, roles = [], user = 'demo-user' }: { config: GridConfig; roles?: string[]; user?: string }) {
+  const [initial, setInitial] = useState<Layout | null>(null);
+  useEffect(() => {
+    const ac = new AbortController();
+    fetch(apiUrl(`${config.baseUrl}/layout`), { headers: { 'X-User': user }, signal: ac.signal })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((saved) => { if (!ac.signal.aborted) setInitial(mergeLayout(saved, config)); })
+      .catch(() => { if (!ac.signal.aborted) setInitial(defaultLayout(config)); });
+    return () => ac.abort();
+  }, [config, user]);
+  if (!initial) return <div className="p-6 text-sm text-slate-500" role="status">Yükleniyor…</div>;
+  return <DataGridInner config={config} roles={roles} user={user} initial={initial} />;
+}
+
+function DataGridInner({ config, roles, user, initial }: { config: GridConfig; roles: string[]; user: string; initial: Layout }) {
+  const [state, setState] = useState<GridQueryState>({
+    page: 1,
+    pageSize: initial.pageSize,
+    sort: initial.sort,
+    search: '',
+    tab: config.tabs?.[0]?.key ?? 'all',
+    filters: initial.filters,
+  });
+  const [colOrder, setColOrder] = useState<ColumnOrderState>(initial.order);
+  const [colSizing, setColSizing] = useState<ColumnSizingState>(initial.widths);
+  const [colVis, setColVis] = useState<VisibilityState>(Object.fromEntries(initial.hidden.map((id) => [id, false])));
+  const [pinned, setPinned] = useState<string[]>(initial.pinned);
+  const [panelOpen, setPanelOpen] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
+  const [uploadOpen, setUploadOpen] = useState(false);
+  const [exp, setExp] = useState<{ bytes: number; ac: AbortController } | null>(null);
+  const dragId = useRef<string | null>(null);
+
+  const [searchText, setSearchText] = useState('');
+  const { rows, setRows, loading, error, total, tabCounts, reload } = useGridData(config, state);
+  const [selection, setSelection] = useState<Selection>(emptySel);
+  const [toast, setToast] = useState<Toast>(null);
+  const [busy, setBusy] = useState(false);
+  const [pending, setPending] = useState<{ item: MenuButton; values?: unknown } | null>(null);
+  const [mismatch, setMismatch] = useState<{ item: MenuButton; actual: number; key: string; values?: unknown } | null>(null);
+  const lastIdx = useRef<number | null>(null);
+
+  const showToast = (text: string, tone: 'ok' | 'err') => {
+    setToast({ text, tone });
+    window.setTimeout(() => setToast((t) => (t?.text === text ? null : t)), 6000);
+  };
+
+  // Clear selection when search, filters, or active tab changes; preserve across paging and sorting
+  const selKey = JSON.stringify([state.search, state.filters, state.tab]);
+  useEffect(() => { setSelection(emptySel()); lastIdx.current = null; }, [selKey]);
+
+  const isSel = (id: number) => (selection.mode === 'ids' ? selection.ids.has(id) : !selection.excluded.has(id));
+  const selCount = selection.mode === 'ids' ? selection.ids.size : Math.max(0, (total ?? 0) - selection.excluded.size);
+  const setSelected = (ids: number[], on: boolean) => setSelection((cur) => {
+    if (cur.mode === 'ids') { const n = new Set(cur.ids); ids.forEach((i) => (on ? n.add(i) : n.delete(i))); return { mode: 'ids', ids: n }; }
+    const n = new Set(cur.excluded); ids.forEach((i) => (on ? n.delete(i) : n.add(i))); return { mode: 'all', excluded: n };
+  });
+  const clickRow = (idx: number, shift: boolean) => {
+    const id = rowId(rows[idx]);
+    const on = !isSel(id);
+    if (shift && lastIdx.current != null) {
+      const [a, b] = [Math.min(lastIdx.current, idx), Math.max(lastIdx.current, idx)];
+      setSelected(rows.slice(a, b + 1).map(rowId), on);
+    } else setSelected([id], on);
+    lastIdx.current = idx;
+  };
+  const pageAllSelected = rows.length > 0 && rows.every((r) => isSel(rowId(r)));
+  const pageSomeSelected = rows.some((r) => isSel(rowId(r)));
+
+  const menuCtx: MenuContext = {
+    count: selCount,
+    mode: selection.mode === 'ids' ? 'ids' : 'all',
+    rows: rows.filter((r) => isSel(rowId(r))),
+  };
+
+  // Optimistic inline cell update with automatic rollback and toast notification on server failure
+  const saveCell = async (row: Row, field: string, value: string) => {
+    const old = row[field];
+    const parsed = value === 'true' ? true : value === 'false' ? false : value;
+    setRows((rs) => rs.map((r) => (r.id === row.id ? { ...r, [field]: parsed } : r)));
+    try {
+      const r = await fetch(apiUrl(`${config.baseUrl}/${row.id}`), {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'X-Roles': roles.join(',') },
+        body: JSON.stringify({ field, value }),
+      });
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error ?? `Sunucu hatası (${r.status})`);
+    } catch (e) {
+      setRows((rs) => rs.map((r) => (r.id === row.id ? { ...r, [field]: old } : r)));
+      showToast(`Kaydedilemedi: ${(e as Error).message}`, 'err');
+    }
+  };
+
+  const selectionPayload = () => selection.mode === 'ids'
+    ? { mode: 'ids', ids: [...selection.ids] }
+    : { mode: 'allMatching', query: toRequest(state, false), excludedIds: [...selection.excluded], expectedCount: selCount };
+
+  const execute = async (item: MenuButton, values?: unknown, key: string = crypto.randomUUID(), confirmCountChange = false) => {
+    setBusy(true);
+    try {
+      if (item.run && !item.action) { await item.run({ ...menuCtx, values }); reload(); return; }
+      const r = await fetch(apiUrl(`${config.baseUrl}/bulk/${item.action}`), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Roles': roles.join(',') },
+        body: JSON.stringify({ selection: selectionPayload(), idempotencyKey: key, confirmCountChange }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (r.status === 409 && d.error === 'count-mismatch') { setMismatch({ item, actual: d.actual, key, values }); return; }
+      if (!r.ok) throw new Error(d.error ?? `Sunucu hatası (${r.status})`);
+      showToast(`${formatNumber(d.updated)} kayıt güncellendi${d.failed ? `, ${formatNumber(d.failed)} kayıt güncellenemedi` : ''}`, d.failed ? 'err' : 'ok');
+      reload();
+    } catch (e) { showToast((e as Error).message, 'err'); }
+    finally { setBusy(false); }
+  };
+
+  const runItem = (item: MenuButton) => {
+    if (busy) return;
+    if (item.confirm || item.form) setPending({ item });
+    else void execute(item);
+  };
+
+  // Global search triggers ~300 ms after typing stops and resets to page 1
+  const firstSearch = useRef(true);
+  useEffect(() => {
+    if (firstSearch.current) { firstSearch.current = false; return; }
+    const t = setTimeout(() => setState((s) => (s.search === searchText.trim() ? s : { ...s, search: searchText.trim(), page: 1 })), 300);
+    return () => clearTimeout(t);
+  }, [searchText]);
+
+  const setFilter = (id: string, v: FilterValue | undefined) =>
+    setState((s) => {
+      const filters: FilterState = { ...s.filters };
+      if (v) filters[id] = v; else delete filters[id];
+      return { ...s, filters, page: 1 };
+    });
+
+  const toggleSort = (id: string, multi: boolean) =>
+    setState((s) => {
+      const cur = s.sort.find((x) => x.id === id);
+      const next: SortState | undefined = !cur ? { id, dir: 'asc' } : cur.dir === 'asc' ? { id, dir: 'desc' } : undefined;
+      let sort: SortState[];
+      if (multi) sort = next ? (cur ? s.sort.map((x) => (x.id === id ? next : x)) : [...s.sort, next]) : s.sort.filter((x) => x.id !== id);
+      else sort = next ? [next] : [];
+      return { ...s, sort, page: 1 };
+    });
+
+  const columns = useMemo<ColumnDef<Row>[]>(
+    () => config.columns.map((c) => ({
+      id: c.id,
+      accessorFn: (r) => r[c.id],
+      header: c.header,
+      size: c.width ?? 120,
+      minSize: c.minWidth ?? 60,
+      meta: c,
+      cell: (ctx) => renderCell(c, ctx.row.original, { save: saveCell }),
+    })),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [config.columns, roles.join(',')],
+  );
+
+  const table = useReactTable({
+    data: rows,
+    columns,
+    getCoreRowModel: getCoreRowModel(),
+    manualSorting: true,
+    manualFiltering: true,
+    manualPagination: true,
+    enableColumnResizing: true,
+    columnResizeMode: 'onChange',
+    state: { columnOrder: colOrder, columnSizing: colSizing, columnVisibility: colVis, columnPinning: { left: pinned } },
+    onColumnOrderChange: setColOrder,
+    onColumnSizingChange: setColSizing,
+    onColumnVisibilityChange: setColVis,
+    onColumnPinningChange: (u) => setPinned((prev) => (typeof u === 'function' ? u({ left: prev, right: [] }) : u).left ?? []),
+  });
+
+  const headers = table.getHeaderGroups()[0].headers;
+  const vcols = headers.map((h) => h.column);
+  // Precompute sticky left offsets once per layout change instead of per rendered cell
+  const leftMap = useMemo(() => {
+    const m: Record<string, number> = {};
+    for (const id of pinned) {
+      const col = table.getColumn(id);
+      if (col) m[id] = CHK_W + col.getStart('left');
+    }
+    return m;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pinned, colOrder, colSizing, colVis]);
+  const leftOf = (id: string) => leftMap[id];
+
+  const moveCol = (id: string, beforeId: string) => setColOrder((o) => {
+    const n = o.filter((x) => x !== id); n.splice(n.indexOf(beforeId), 0, id); return n;
+  });
+  const shiftCol = (id: string, d: -1 | 1) => setColOrder((o) => {
+    const i = o.indexOf(id), j = i + d; if (j < 0 || j >= o.length) return o;
+    const n = [...o]; [n[i], n[j]] = [n[j], n[i]]; return n;
+  });
+  const togglePin = (id: string) => setPinned((p) => (p.includes(id) ? p.filter((x) => x !== id) : [...p, id]));
+
+  const layoutNow = (): Layout => ({
+    order: colOrder,
+    widths: colSizing,
+    hidden: Object.entries(colVis).filter(([, v]) => v === false).map(([k]) => k),
+    pinned,
+    sort: state.sort,
+    filters: state.filters,
+    pageSize: state.pageSize,
+  });
+
+  const saveLayout = async () => {
+    const r = await fetch(apiUrl(`${config.baseUrl}/layout`), {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'X-User': user },
+      body: JSON.stringify(layoutNow()),
+    });
+    showToast(r.ok ? 'Düzen kaydedildi' : 'Düzen kaydedilemedi', r.ok ? 'ok' : 'err');
+  };
+
+  const resetLayout = async () => {
+    const r = await fetch(apiUrl(`${config.baseUrl}/layout`), { method: 'DELETE', headers: { 'X-User': user } });
+    if (!r.ok) { showToast('Varsayılana dönülemedi', 'err'); return; }
+    const d = defaultLayout(config);
+    setColOrder(d.order); setColSizing(d.widths); setColVis(Object.fromEntries(d.hidden.map((id) => [id, false]))); setPinned(d.pinned);
+    setSearchText(''); setState((s) => ({ ...s, sort: d.sort, filters: {}, search: '', pageSize: d.pageSize, page: 1 }));
+    showToast('Varsayılan düzene dönüldü', 'ok');
+  };
+
+  // Streaming CSV export: keeps the UI interactive and supports cancellation
+  const startExport = async (scope: 'selected' | 'filtered') => {
+    setExportOpen(false);
+    const ac = new AbortController();
+    setExp({ bytes: 0, ac });
+    const cols = vcols.map((c) => c.columnDef.meta as ColumnConfig).filter((c) => c.exportable !== false)
+      .map((c) => ({ field: c.displayField ?? c.id, header: c.header }));
+    try {
+      const r = await fetch(apiUrl(`${config.baseUrl}/export`), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Roles': roles.join(','), 'X-User': user },
+        signal: ac.signal,
+        body: JSON.stringify({ scope, selection: scope === 'selected' ? selectionPayload() : undefined, query: toRequest(state), columns: cols }),
+      });
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error ?? `Sunucu hatası (${r.status})`);
+      const reader = r.body!.getReader();
+      const chunks: Uint8Array[] = []; let bytes = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value); bytes += value.length; setExp({ bytes, ac });
+      }
+      const url = URL.createObjectURL(new Blob(chunks as BlobPart[], { type: 'text/csv;charset=utf-8' }));
+      const a = document.createElement('a'); a.href = url; a.download = `${config.screenKey}.csv`; a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 10_000);
+      showToast('CSV dışa aktarma tamamlandı', 'ok');
+    } catch (e) {
+      if ((e as Error).name === 'AbortError') showToast('Dışa aktarma iptal edildi', 'err');
+      else showToast(`Dışa aktarma başarısız: ${(e as Error).message}`, 'err');
+    } finally { setExp(null); }
+  };
+
+  const totalPages = total == null ? null : Math.max(1, Math.ceil(total / state.pageSize));
+  const from = total === 0 ? 0 : (state.page - 1) * state.pageSize + 1;
+  const to = (state.page - 1) * state.pageSize + rows.length;
+  const goto = (p: number) => setState((s) => ({ ...s, page: Math.max(1, totalPages ? Math.min(totalPages, p) : p) }));
+  const filtered = hasActiveFilters(state.filters) || !!state.search;
+  const [pageInput, setPageInput] = useState('1');
+  useEffect(() => setPageInput(String(state.page)), [state.page]);
+
+  const width = table.getTotalSize() + CHK_W;
+  const itemLabel = config.itemLabel ?? 'kayıt';
+
+  return (
+    <section className="flex min-h-0 flex-1 flex-col rounded-md border border-slate-300 bg-white text-[var(--grid-font-size)]" aria-label={config.title}>
+      {config.menu && (
+        <div className="flex flex-wrap items-center gap-3 border-b border-slate-200 bg-[var(--grid-toolbar-bg)] px-3 py-2">
+          <span className="text-xs font-semibold text-slate-700" aria-live="polite" data-testid="sel-count">
+            {selCount > 0 ? `${formatNumber(selCount)} ${itemLabel} seçildi` : 'Seçim yok'}
+          </span>
+          <GridMenu items={config.menu} ctx={menuCtx} busy={busy} roles={roles} onRun={runItem} />
+        </div>
+      )}
+
+      {/* Banner offering cross-page selection once the entire current page is selected */}
+      {selection.mode === 'ids' && pageAllSelected && total != null && total > rows.length && (
+        <div role="status" className="border-b border-amber-200 bg-amber-50 px-3 py-1.5 text-xs">
+          Bu sayfadaki {formatNumber(rows.length)} kayıt seçildi. Filtreye uyan {formatNumber(total)} kaydın tümü seçilsin mi?{' '}
+          <button className="font-semibold text-[var(--grid-link)] underline" onClick={() => setSelection({ mode: 'all', excluded: new Set() })}>Tümünü seç</button>
+        </div>
+      )}
+      {selection.mode === 'all' && (
+        <div role="status" className="border-b border-amber-200 bg-amber-50 px-3 py-1.5 text-xs">
+          Filtreye uyan {formatNumber(total ?? 0)} kaydın tümü seçili{selection.excluded.size > 0 && ` (${formatNumber(selection.excluded.size)} hariç)`}.{' '}
+          <button className="font-semibold text-[var(--grid-link)] underline" onClick={() => setSelection(emptySel())}>Seçimi temizle</button>
+        </div>
+      )}
+
+      {/* Global search and status tabs */}
+      <div className="flex flex-wrap items-center gap-3 border-b border-slate-200 bg-[var(--grid-toolbar-bg)] px-3 py-2">
+        <div className="relative">
+          <Search className="pointer-events-none absolute left-2 top-1.5 h-3.5 w-3.5 text-slate-400" />
+          <input
+            type="search" aria-label="Genel arama" placeholder={config.searchPlaceholder ?? 'Ara…'}
+            value={searchText} onChange={(e) => setSearchText(e.target.value)}
+            className="h-7 w-64 rounded border border-slate-300 bg-white pl-7 pr-2 text-xs outline-none focus:border-[var(--grid-accent)]"
+          />
+        </div>
+        {config.tabs && (
+          <div role="tablist" className="flex items-center gap-1">
+            {config.tabs.map((t) => (
+              <button key={t.key} role="tab" aria-selected={state.tab === t.key}
+                onClick={() => setState((s) => ({ ...s, tab: t.key, page: 1 }))}
+                className={`rounded-full border px-3 py-0.5 text-xs font-medium ${state.tab === t.key ? 'border-[var(--grid-accent)] bg-[var(--grid-accent)] text-white' : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100'}`}>
+                {t.label}
+                {tabCounts[t.key] != null && <span className="ml-1 opacity-80">{formatNumber(tabCounts[t.key])}</span>}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Scrollable data table */}
+      <div className="relative min-h-0 flex-1 overflow-auto" style={{ minHeight: ROW_H * 12 }}>
+        {loading && <div className="sticky left-0 top-0 z-30 h-0.5 w-full animate-pulse bg-[var(--grid-accent)]" aria-hidden />}
+        <table role="grid" aria-rowcount={total ?? undefined} aria-busy={loading} className="border-collapse" style={{ width, tableLayout: 'fixed' }}>
+          <thead>
+            <tr>
+              <th scope="col" style={{ width: CHK_W, left: 0 }} className="dg-pin sticky top-0 z-30 border-b border-r border-slate-200 bg-[var(--grid-header-bg)] px-2">
+                <input type="checkbox" aria-label="Bu sayfadaki tüm kayıtları seç" checked={pageAllSelected}
+                  ref={(el) => { if (el) el.indeterminate = !pageAllSelected && pageSomeSelected; }}
+                  onChange={(e) => setSelected(rows.map(rowId), e.target.checked)} />
+              </th>
+              {headers.map((h) => {
+                const c = h.column.columnDef.meta as ColumnConfig;
+                const sk = c.sortField ?? c.id;
+                const sort = state.sort.find((x) => x.id === sk);
+                const idx = state.sort.findIndex((x) => x.id === sk);
+                const sortable = c.sortable !== false;
+                const left = leftOf(c.id);
+                return (
+                  <th key={h.id} scope="col" draggable onDragStart={() => { dragId.current = c.id; }}
+                    onDragOver={(e) => e.preventDefault()}
+                    onDrop={() => { if (dragId.current && dragId.current !== c.id) moveCol(dragId.current, c.id); dragId.current = null; }}
+                    style={{ width: h.getSize(), left }}
+                    aria-sort={sort ? (sort.dir === 'asc' ? 'ascending' : 'descending') : 'none'}
+                    className={`group/h sticky top-0 ${left != null ? 'z-30' : 'z-20'} border-b border-r border-slate-200 bg-[var(--grid-header-bg)] px-2 py-1 text-xs font-semibold text-slate-700 ${alignCls[c.align ?? 'left']}`}>
+                    {sortable ? (
+                      <button type="button" title="Sırala (Shift ile çoklu) · başlığı sürükleyerek taşı" onClick={(e) => toggleSort(sk, e.shiftKey)}
+                        className="flex w-full items-center gap-1 truncate">
+                        <span className="truncate">{c.header}</span>
+                        {sort && (sort.dir === 'asc' ? <ArrowUp className="h-3 w-3 shrink-0" /> : <ArrowDown className="h-3 w-3 shrink-0" />)}
+                        {sort && state.sort.length > 1 && <sup className="text-[9px]">{idx + 1}</sup>}
+                      </button>
+                    ) : <span className="truncate">{c.header}</span>}
+                    <div role="separator" aria-label={`${c.header} genişliği`} onMouseDown={h.getResizeHandler()} onTouchStart={h.getResizeHandler()}
+                      onClick={(e) => e.stopPropagation()} draggable onDragStart={(e) => { e.preventDefault(); e.stopPropagation(); }}
+                      className="absolute right-0 top-0 h-full w-1.5 cursor-col-resize select-none hover:bg-[var(--grid-accent)]/40" />
+                  </th>
+                );
+              })}
+            </tr>
+            <tr>
+              <th className="dg-pin sticky top-[27px] z-30 border-b border-r border-slate-200 bg-[var(--grid-header-bg)]" style={{ left: 0 }} />
+              {vcols.map((col) => {
+                const c = col.columnDef.meta as ColumnConfig;
+                const left = leftOf(c.id);
+                return (
+                  <th key={c.id} style={{ left }} className={`sticky top-[27px] ${left != null ? 'z-30' : 'z-20'} border-b border-r border-slate-200 px-1 py-1 font-normal ${state.filters[c.id] ? 'bg-[var(--grid-filter-active)]' : 'bg-[var(--grid-header-bg)]'}`}>
+                    {c.filterable !== false && <ColumnFilter col={c} value={state.filters[c.id]} onChange={(v) => setFilter(c.id, v)} />}
+                  </th>
+                );
+              })}
+            </tr>
+          </thead>
+          <tbody className={loading && rows.length ? 'opacity-60 transition-opacity' : ''}>
+            {table.getRowModel().rows.map((r, i) => (
+              <tr key={String(r.original.id ?? i)} style={{ height: ROW_H }} aria-selected={isSel(rowId(r.original))}
+                onClick={(e) => { if (!(e.target as HTMLElement).closest('button,a,input,select,[data-no-select]')) clickRow(i, e.shiftKey); }}
+                className={`dg-row group cursor-default border-b border-slate-100 ${isSel(rowId(r.original)) ? 'bg-[var(--grid-row-selected)] hover:bg-[var(--grid-row-selected-hover)]' : 'hover:bg-[var(--grid-row-hover)]'}`}>
+                <td className="dg-pin sticky z-10 border-r border-slate-100 px-2" style={{ width: CHK_W, left: 0 }}>
+                  <input type="checkbox" aria-label={`Satırı seç: ${String(r.original.orderNo ?? r.original.sku ?? r.original.id)}`} checked={isSel(rowId(r.original))}
+                    onClick={(e) => { e.stopPropagation(); clickRow(i, (e as unknown as MouseEvent).shiftKey); }} onChange={() => {}} />
+                </td>
+                {r.getVisibleCells().map((cell) => {
+                  const c = cell.column.columnDef.meta as ColumnConfig;
+                  const emph = c.emphasis?.(r.original);
+                  return (
+                    <td key={cell.id} style={{ width: cell.column.getSize(), left: leftOf(c.id) }}
+                      className={`${leftOf(c.id) !== undefined ? 'dg-pin sticky z-10' : ''} overflow-hidden px-2 text-xs ${alignCls[c.align ?? 'left']} ${emph === 'danger' ? 'font-semibold text-rose-700' : emph === 'warn' ? 'font-semibold text-amber-700' : ''}`}>
+                      {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                    </td>
+                  );
+                })}
+              </tr>
+            ))}
+            {loading && rows.length === 0 && Array.from({ length: 12 }).map((_, i) => (
+              <tr key={`sk${i}`} style={{ height: ROW_H }}>
+                <td />
+                {vcols.map((c) => <td key={c.id} className="px-2"><div className="h-2.5 animate-pulse rounded bg-slate-200" /></td>)}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+
+        {!loading && !error && rows.length === 0 && (
+          <div className="sticky left-0 flex flex-col items-center gap-2 py-16 text-sm text-slate-500" role="status">
+            {filtered ? <>Filtreye uyan kayıt yok.<button className="rounded border border-slate-300 px-3 py-1 text-xs hover:bg-slate-100" onClick={() => { setSearchText(''); setState((s) => ({ ...s, search: '', filters: {}, page: 1 })); }}>Filtreleri temizle</button></> : 'Kayıt yok.'}
+          </div>
+        )}
+        {error && (
+          <div className="sticky left-0 flex flex-col items-center gap-2 py-16 text-sm text-rose-700" role="alert">
+            <AlertTriangle className="h-5 w-5" /> {error}
+            <button className="rounded border border-rose-300 px-3 py-1 text-xs hover:bg-rose-50" onClick={reload}>Tekrar dene</button>
+          </div>
+        )}
+      </div>
+
+      {/* Footer toolbar: actions, layout persistence, and pagination */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-[var(--grid-toolbar-bg)] px-3 py-1.5 text-xs">
+        <div className="flex items-center gap-2">
+          <span aria-live="polite" className="tabular-nums text-slate-600">
+            {total == null ? '…' : `${formatNumber(from)}–${formatNumber(to)} / ${formatNumber(total)} kayıt`}
+          </span>
+          <button type="button" title="Yenile" aria-label="Yenile" onClick={reload} className="rounded border border-slate-300 bg-white p-1 hover:bg-slate-100">
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+          </button>
+          <button type="button" title="Filtreleri temizle" aria-label="Filtreleri temizle" disabled={!filtered}
+            onClick={() => { setSearchText(''); setState((s) => ({ ...s, search: '', filters: {}, page: 1 })); }}
+            className="rounded border border-slate-300 bg-white p-1 hover:bg-slate-100 disabled:opacity-40">
+            <FilterX className="h-3.5 w-3.5" />
+          </button>
+          <span className="mx-1 h-4 w-px bg-slate-300" aria-hidden />
+          <button type="button" title="Dışa aktar (CSV)" aria-label="Dışa aktar" disabled={!!exp} onClick={() => setExportOpen(true)} className="rounded border border-slate-300 bg-white p-1 hover:bg-slate-100 disabled:opacity-40"><Download className="h-3.5 w-3.5" /></button>
+          <button type="button" title="Veri yükle" aria-label="Veri yükle" onClick={() => (config.onUpload ? config.onUpload() : setUploadOpen(true))} className="rounded border border-slate-300 bg-white p-1 hover:bg-slate-100"><Upload className="h-3.5 w-3.5" /></button>
+          <div className="relative">
+            <button type="button" title="Kolonlar" aria-label="Kolonlar" aria-expanded={panelOpen} onClick={() => setPanelOpen((o) => !o)} className="rounded border border-slate-300 bg-white p-1 hover:bg-slate-100"><Columns3 className="h-3.5 w-3.5" /></button>
+            {panelOpen && (
+              <div role="dialog" aria-label="Kolonlar" className="absolute bottom-8 left-0 z-40 max-h-96 w-72 overflow-auto rounded-md border border-slate-300 bg-white p-2 shadow-lg">
+                <div className="mb-1 flex items-center justify-between font-semibold text-slate-700">Kolonlar <button className="text-slate-500" onClick={() => setPanelOpen(false)} aria-label="Kapat">✕</button></div>
+                {colOrder.map((id) => {
+                  const c = config.columns.find((x) => x.id === id); if (!c) return null;
+                  const col = table.getColumn(id)!;
+                  return (
+                    <div key={id} className="flex items-center gap-1 rounded px-1 py-0.5 hover:bg-slate-100">
+                      <label className="flex min-w-0 flex-1 items-center gap-1.5">
+                        <input type="checkbox" checked={col.getIsVisible()} disabled={c.hideable === false} onChange={(e) => col.toggleVisibility(e.target.checked)} />
+                        <span className="truncate">{c.header}</span>
+                      </label>
+                      <button type="button" aria-label={`${c.header} kolonunu sabitle`} aria-pressed={pinned.includes(id)} title="Sola sabitle" onClick={() => togglePin(id)}
+                        className={`rounded p-0.5 ${pinned.includes(id) ? 'bg-[var(--grid-accent)] text-white' : 'text-slate-500 hover:bg-slate-200'}`}><Pin className="h-3 w-3" /></button>
+                      <button type="button" aria-label={`${c.header} yukarı`} onClick={() => shiftCol(id, -1)} className="rounded p-0.5 text-slate-500 hover:bg-slate-200"><ChevronUp className="h-3 w-3" /></button>
+                      <button type="button" aria-label={`${c.header} aşağı`} onClick={() => shiftCol(id, 1)} className="rounded p-0.5 text-slate-500 hover:bg-slate-200"><ChevronDown className="h-3 w-3" /></button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+          <button type="button" title="Düzeni kaydet" aria-label="Düzeni kaydet" onClick={saveLayout} className="rounded border border-slate-300 bg-white p-1 hover:bg-slate-100"><Save className="h-3.5 w-3.5" /></button>
+          <button type="button" title="Varsayılana dön" aria-label="Varsayılana dön" onClick={resetLayout} className="rounded border border-slate-300 bg-white p-1 hover:bg-slate-100"><RotateCcw className="h-3.5 w-3.5" /></button>
+          {exp && (
+            <span role="status" className="ml-2 flex items-center gap-2 text-slate-700">
+              CSV hazırlanıyor… {(exp.bytes / 1024 / 1024).toFixed(1)} MB
+              <button className="rounded border border-rose-300 px-2 py-0.5 text-rose-700 hover:bg-rose-50" onClick={() => exp.ac.abort()}>İptal</button>
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-2">
+          <label className="flex items-center gap-1 text-slate-600">Sayfa başına
+            <select className="h-6 rounded border border-slate-300 bg-white" value={state.pageSize}
+              onChange={(e) => setState((s) => ({ ...s, pageSize: Number(e.target.value), page: 1 }))}>
+              {PAGE_SIZES.map((n) => <option key={n} value={n}>{n}</option>)}
+            </select>
+          </label>
+          <nav aria-label="Sayfalama" className="flex items-center gap-1">
+            <PgBtn label="İlk sayfa" disabled={state.page <= 1} onClick={() => goto(1)}><ChevronsLeft className="h-3.5 w-3.5" /></PgBtn>
+            <PgBtn label="Önceki sayfa" disabled={state.page <= 1} onClick={() => goto(state.page - 1)}><ChevronLeft className="h-3.5 w-3.5" /></PgBtn>
+            <input aria-label="Sayfa numarası" className="h-6 w-12 rounded border border-slate-300 bg-white text-center tabular-nums"
+              value={pageInput} onChange={(e) => setPageInput(e.target.value.replace(/\D/g, ''))}
+              onKeyDown={(e) => { if (e.key === 'Enter' && pageInput) goto(Number(pageInput)); }}
+              onBlur={() => setPageInput(String(state.page))} />
+            <span className="tabular-nums text-slate-600">/ {totalPages == null ? '…' : formatNumber(totalPages)}</span>
+            <PgBtn label="Sonraki sayfa" disabled={totalPages != null ? state.page >= totalPages : rows.length < state.pageSize} onClick={() => goto(state.page + 1)}><ChevronRight className="h-3.5 w-3.5" /></PgBtn>
+            <PgBtn label="Son sayfa" disabled={totalPages == null || state.page >= totalPages} onClick={() => totalPages && goto(totalPages)}><ChevronsRight className="h-3.5 w-3.5" /></PgBtn>
+          </nav>
+        </div>
+      </div>
+
+      {toast && (
+        <div role="status" aria-live="polite" className={`fixed bottom-6 right-6 z-50 max-w-sm rounded-md border px-4 py-2 text-sm shadow-lg ${toast.tone === 'ok' ? 'border-emerald-300 bg-emerald-50 text-emerald-800' : 'border-rose-300 bg-rose-50 text-rose-800'}`}>
+          {toast.text}
+        </div>
+      )}
+
+      {exportOpen && (
+        <Modal title="CSV dışa aktar" onClose={() => setExportOpen(false)}>
+          <p className="mb-3 text-xs text-slate-600">Görünen kolonlar, ekrandaki sıra ve sıralama ile aktarılır.</p>
+          <div className="flex flex-col gap-2">
+            <button disabled={selCount === 0} onClick={() => startExport('selected')} className="rounded border border-slate-300 px-3 py-2 text-left text-xs hover:bg-slate-100 disabled:opacity-40">
+              Seçili kayıtlar ({formatNumber(selCount)})
+            </button>
+            <button onClick={() => startExport('filtered')} className="rounded border border-slate-300 px-3 py-2 text-left text-xs hover:bg-slate-100">
+              Filtreye uyan tüm kayıtlar ({total == null ? '…' : formatNumber(total)})
+            </button>
+          </div>
+        </Modal>
+      )}
+
+      {uploadOpen && (
+        <Modal title="Veri yükle" onClose={() => setUploadOpen(false)}>
+          <p className="text-xs text-slate-600">
+            Veri içe aktarma akışı bu bileşenin kapsamı dışındadır. <code>config.onUpload</code> callback&apos;i ile dışarıdan kendi yükleme pencerenizi bağlayabilirsiniz.
+          </p>
+          <div className="mt-4 flex justify-end">
+            <button autoFocus className="rounded bg-[var(--grid-accent)] px-3 py-1 text-xs font-semibold text-white" onClick={() => setUploadOpen(false)}>Kapat</button>
+          </div>
+        </Modal>
+      )}
+
+      {pending && (
+        <Modal title={pending.item.confirm?.title ?? pending.item.label} onClose={() => setPending(null)}>
+          {pending.item.form ? pending.item.form({
+            submit: (values) => { const it = pending.item; setPending(null); void execute(it, values); },
+            cancel: () => setPending(null),
+          }) : (
+            <>
+              <p className="text-sm text-slate-700">{pending.item.confirm!.message(selCount)}</p>
+              <div className="mt-4 flex justify-end gap-2">
+                <button className="rounded border border-slate-300 px-3 py-1 text-xs hover:bg-slate-100" onClick={() => setPending(null)}>Vazgeç</button>
+                <button autoFocus className="rounded bg-[var(--grid-accent)] px-3 py-1 text-xs font-semibold text-white" onClick={() => { const it = pending.item; setPending(null); void execute(it); }}>Onayla</button>
+              </div>
+            </>
+          )}
+        </Modal>
+      )}
+
+      {mismatch && (
+        <Modal title="Kayıt sayısı değişti" onClose={() => { setMismatch(null); setBusy(false); }}>
+          <p className="text-sm text-slate-700">Seçtiğinizde {formatNumber(selCount)} olan kayıt sayısı şimdi {formatNumber(mismatch.actual)}. Yine de devam edilsin mi?</p>
+          <div className="mt-4 flex justify-end gap-2">
+            <button className="rounded border border-slate-300 px-3 py-1 text-xs hover:bg-slate-100" onClick={() => { setMismatch(null); reload(); }}>Vazgeç</button>
+            <button autoFocus className="rounded bg-[var(--grid-accent)] px-3 py-1 text-xs font-semibold text-white"
+              onClick={() => { const m = mismatch; setMismatch(null); void execute(m.item, m.values, m.key, true); }}>Devam et</button>
+          </div>
+        </Modal>
+      )}
+    </section>
+  );
+}
+
+function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: React.ReactNode }) {
+  useEffect(() => {
+    const k = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
+    document.addEventListener('keydown', k);
+    return () => document.removeEventListener('keydown', k);
+  }, [onClose]);
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30" onMouseDown={onClose}>
+      <div role="dialog" aria-modal="true" aria-label={title} className="w-[26rem] rounded-lg bg-white p-5 shadow-xl" onMouseDown={(e) => e.stopPropagation()}>
+        <h3 className="mb-2 text-sm font-bold">{title}</h3>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+function PgBtn({ label, disabled, onClick, children }: { label: string; disabled?: boolean; onClick: () => void; children: React.ReactNode }) {
+  return (
+    <button type="button" title={label} aria-label={label} disabled={disabled} onClick={onClick}
+      className="rounded border border-slate-300 bg-white p-1 hover:bg-slate-100 disabled:opacity-40">{children}</button>
+  );
+}

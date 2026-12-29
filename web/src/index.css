@@ -1,0 +1,20 @@
+@import "tailwindcss";
+
+/* Data-grid theme tokens: colors, typography, and spacing */
+:root {
+  --grid-font-size: 12px;
+  --grid-accent: #1e3a8a;
+  --grid-link: #1d4ed8;
+  --grid-header-bg: #f1f5f9;
+  --grid-toolbar-bg: #fefce8;
+  --grid-row-hover: #eef2ff;
+  --grid-row-selected: #fef9c3;
+  --grid-row-selected-hover: #fde68a;
+  --grid-filter-active: #fff7d6;
+}
+
+/* Opaque backgrounds for left-pinned sticky cells during horizontal scroll */
+.dg-row td.dg-pin { background: #fff; }
+.dg-row:hover td.dg-pin { background: var(--grid-row-hover); }
+.dg-row[aria-selected="true"] td.dg-pin { background: var(--grid-row-selected); }
+.dg-row[aria-selected="true"]:hover td.dg-pin { background: var(--grid-row-selected-hover); }

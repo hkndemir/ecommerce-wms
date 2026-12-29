@@ -1,0 +1,7 @@
+.DS_Store
+backend/*/bin/
+backend/*/obj/
+web/node_modules/
+web/dist/
+web/*.tsbuildinfo
+*.log

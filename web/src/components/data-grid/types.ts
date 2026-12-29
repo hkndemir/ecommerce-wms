@@ -1,0 +1,104 @@
+import type { ReactNode } from 'react';
+
+export type ColType = 'text' | 'number' | 'date' | 'datetime' | 'list' | 'bool' | 'lookup';
+
+export interface Option { value: string; label: string }
+export type Tone = 'gray' | 'blue' | 'green' | 'amber' | 'red' | 'purple';
+
+export type Row = Record<string, unknown>;
+
+/** Built-in cell renderers. Use `custom` to mount any external React component in a cell. */
+export type CellSpec =
+  | { kind: 'text' }
+  | { kind: 'number' }
+  | { kind: 'date' }
+  | { kind: 'datetime' }
+  | { kind: 'link'; href?: (row: Row) => string | undefined; onClick?: (row: Row) => void; bold?: boolean }
+  | { kind: 'badge'; tones?: Record<string, Tone> }
+  | { kind: 'progress'; labelField?: string }
+  | { kind: 'twoLine'; subField?: string; subValue?: (row: Row) => string | undefined; subTones?: Record<string, Tone>; onClick?: (row: Row) => void }
+  | { kind: 'bool' }
+  | { kind: 'checkbox' }                                  // Editable inline; persisted to server
+  | { kind: 'dropdown'; options: Option[] }               // Editable inline; persisted to server
+  | { kind: 'button'; label: string; onClick: (row: Row) => void }
+  | { kind: 'icon'; icon: ReactNode; label: string; onClick?: (row: Row) => void }
+  | { kind: 'custom'; render: (ctx: { row: Row; value: unknown }) => ReactNode };
+
+export interface ColumnConfig {
+  id: string;                    // API field name (filter key)
+  displayField?: string;         // Field displayed in the cell (defaults to id)
+  sortField?: string;            // Field sent for sorting (defaults to id)
+  header: string;
+  type: ColType;
+  cell?: CellSpec;               // Defaults to a renderer inferred from type
+  width?: number;
+  minWidth?: number;
+  align?: 'left' | 'right' | 'center';
+  sortable?: boolean;            // Default true
+  filterable?: boolean;          // Default true
+  hideable?: boolean;            // Default true
+  exportable?: boolean;          // Default true
+  defaultVisible?: boolean;      // Default true
+  options?: Option[];            // Choices for list columns
+  lookup?: { url: string };      // Remote search endpoint for lookup columns: GET url?q=...
+  emphasis?: (row: Row) => 'danger' | 'warn' | undefined; // Conditional cell emphasis
+}
+
+// ---- Top toolbar menu ----
+export type SelectionRule = 'none' | 'one' | 'atLeastOne';
+export interface MenuContext { count: number; mode: 'ids' | 'all'; rows: Row[] }
+
+export interface MenuButton {
+  type?: 'button';
+  id: string;
+  label: string;
+  icon?: ReactNode;
+  style?: 'primary' | 'secondary' | 'danger';
+  permission?: string;                       // Hidden if role is missing (also enforced on server)
+  selection?: SelectionRule;                 // Default 'atLeastOne'
+  isEnabled?: (ctx: MenuContext) => boolean; // Custom enabled predicate
+  confirm?: { title: string; message: (count: number) => string };
+  form?: (api: { submit: (values: unknown) => void; cancel: () => void }) => ReactNode;
+  action?: string;                           // Server bulk action key: POST {baseUrl}/bulk/{action}
+  run?: (ctx: MenuContext & { values?: unknown }) => Promise<void> | void; // Custom client handler
+}
+export interface MenuSubmenu { type: 'submenu'; id: string; label: string; icon?: ReactNode; items: MenuItem[] }
+export interface MenuSeparator { type: 'separator' }
+export type MenuItem = MenuButton | MenuSubmenu | MenuSeparator;
+
+export type Selection = { mode: 'ids'; ids: Set<number> } | { mode: 'all'; excluded: Set<number> };
+
+export interface TabConfig { key: string; label: string }
+
+export interface GridConfig {
+  screenKey: string;
+  title?: string;
+  itemLabel?: string;            // Singular item label for selection counter (default 'kayıt')
+  baseUrl: string;               // e.g. '/api/grids/orders'
+  columns: ColumnConfig[];
+  tabs?: TabConfig[];
+  menu?: MenuItem[];
+  onUpload?: () => void;         // External hook for footer 'Veri yükle' button; opens built-in modal if omitted
+  searchPlaceholder?: string;
+  defaultSort?: { id: string; dir: 'asc' | 'desc' }[];
+  defaultPageSize?: 10 | 25 | 50 | 100;
+}
+
+// ---- Query state (mirrors server contract) ----
+export interface FilterValue {
+  op: string;
+  value?: string;
+  value2?: string;
+  values?: string[];
+}
+export type FilterState = Record<string, FilterValue>;
+export interface SortState { id: string; dir: 'asc' | 'desc' }
+
+export interface GridQueryState {
+  page: number;
+  pageSize: number;
+  sort: SortState[];
+  search: string;
+  tab: string;
+  filters: FilterState;
+}
