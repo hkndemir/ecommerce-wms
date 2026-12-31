@@ -29,7 +29,7 @@ export interface FilterProps {
   authToken?: string;
 }
 
-const inputCls = 'h-6 w-full min-w-0 rounded-[var(--grid-control-radius)] border border-[var(--grid-border)] bg-[var(--grid-surface)] px-1.5 text-xs text-[var(--grid-text)] outline-none focus:border-[var(--grid-accent)]';
+const inputCls = 'h-6 w-full min-w-0 rounded-(--grid-control-radius) border border-(--grid-border) bg-(--grid-surface) px-1.5 text-xs text-(--grid-text) outline-none focus:border-(--grid-accent)';
 
 const POPOVER_W = 224; // w-56
 const VIEWPORT_PAD = 8;
@@ -79,16 +79,16 @@ function Popover({ trigger, children, active, compact }: { trigger: (open: boole
   return (
     <div ref={triggerRef} className={`relative min-w-0 ${compact ? 'w-5 shrink-0' : 'flex-1'}`}>
       <button type="button" aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen((o) => !o)}
-        className={`flex h-6 w-full items-center justify-between gap-1 rounded-[var(--grid-control-radius)] border ${compact ? 'px-0.5' : 'px-1.5'} text-left text-xs text-[var(--grid-text)] ${active ? 'border-[var(--grid-accent)] bg-[var(--grid-filter-active)]' : 'border-[var(--grid-border)] bg-[var(--grid-surface)]'}`}>
+        className={`flex h-6 w-full items-center justify-between gap-1 rounded-(--grid-control-radius) border ${compact ? 'px-0.5' : 'px-1.5'} text-left text-xs text-(--grid-text) ${active ? 'border-(--grid-accent) bg-(--grid-filter-active)' : 'border-(--grid-border) bg-(--grid-surface)'}`}>
         {trigger(open)}
-        <ChevronDown className="h-3 w-3 shrink-0 text-[var(--grid-text-muted)]" />
+        <ChevronDown className="h-3 w-3 shrink-0 text-(--grid-text-muted)" />
       </button>
       {open && createPortal(
         <div
           ref={menuRef}
           role="dialog"
           style={{ position: 'fixed', left: pos.left, top: pos.top, width: POPOVER_W, maxHeight: pos.maxHeight }}
-          className="z-50 overflow-auto rounded-[var(--grid-radius)] border border-[var(--grid-border)] bg-[var(--grid-surface)] p-2 text-xs text-[var(--grid-text)] shadow-lg"
+          className="z-50 overflow-auto rounded-(--grid-radius) border border-(--grid-border) bg-(--grid-surface) p-2 text-xs text-(--grid-text) shadow-lg"
         >
           {children}
         </div>,
@@ -130,9 +130,9 @@ function TextNumberFilter({ col, value, onChange }: FilterProps) {
   return (
     <div className="flex w-full items-center gap-1">
       {NO_VALUE.has(op) ? (
-        <span className="flex h-6 flex-1 items-center rounded border border-[var(--grid-accent)] bg-[var(--grid-filter-active)] px-1.5 text-xs">{label(ops, op)}</span>
+        <span className="flex h-6 flex-1 items-center rounded border border-(--grid-accent) bg-(--grid-filter-active) px-1.5 text-xs">{label(ops, op)}</span>
       ) : (
-        <input className={`${inputCls} ${value ? 'border-[var(--grid-accent)] bg-[var(--grid-filter-active)]' : ''}`}
+        <input className={`${inputCls} ${value ? 'border-(--grid-accent) bg-(--grid-filter-active)' : ''}`}
           aria-label={`${col.header} filtre`} placeholder={isNum ? '#' : 'Ara'} inputMode={isNum ? 'decimal' : 'text'}
           value={text} onChange={(e) => setText(e.target.value)} />
       )}
@@ -241,7 +241,7 @@ function ListFilter({ col, value, onChange }: FilterProps) {
 
 function BoolFilter({ col, value, onChange }: FilterProps) {
   return (
-    <select aria-label={`${col.header} filtre`} className={`${inputCls} ${value ? 'border-[var(--grid-accent)] bg-[var(--grid-filter-active)]' : ''}`}
+    <select aria-label={`${col.header} filtre`} className={`${inputCls} ${value ? 'border-(--grid-accent) bg-(--grid-filter-active)' : ''}`}
       value={value?.op ?? 'all'} onChange={(e) => onChange(e.target.value === 'all' ? undefined : { op: e.target.value })}>
       <option value="all">Tümü</option><option value="yes">Evet</option><option value="no">Hayır</option>
     </select>

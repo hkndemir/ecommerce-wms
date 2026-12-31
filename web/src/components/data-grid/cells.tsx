@@ -22,10 +22,10 @@ export function Badge({ text, tone = 'gray' }: { text: string; tone?: Tone }) {
 export function Progress({ pct, label }: { pct: number; label?: string }) {
   return (
     <div className="w-full" title={label}>
-      <div className="h-1.5 w-full rounded bg-[var(--grid-border-subtle)]" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
-        <div className="h-1.5 rounded bg-[var(--grid-accent)]" style={{ width: `${Math.max(0, Math.min(100, pct))}%` }} />
+      <div className="h-1.5 w-full rounded bg-(--grid-border-subtle)" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
+        <div className="h-1.5 rounded bg-(--grid-accent)" style={{ width: `${Math.max(0, Math.min(100, pct))}%` }} />
       </div>
-      {label && <div className="mt-0.5 truncate text-[10px] text-[var(--grid-text-muted)]">{label}</div>}
+      {label && <div className="mt-0.5 truncate text-[10px] text-(--grid-text-muted)">{label}</div>}
     </div>
   );
 }
@@ -45,7 +45,7 @@ export interface CellCtx { save: (row: Row, field: string, value: string) => Pro
 function Dropdown({ value, options, onChange, label }: { value: string; options: { value: string; label: string }[]; onChange: (v: string) => Promise<void>; label: string }) {
   const [busy, setBusy] = useState(false);
   return (
-    <select data-no-select aria-label={label} disabled={busy} value={value} className="h-6 w-full rounded-[var(--grid-control-radius)] border border-[var(--grid-border)] bg-[var(--grid-surface)] text-xs text-[var(--grid-text)]"
+    <select data-no-select aria-label={label} disabled={busy} value={value} className="h-6 w-full rounded-(--grid-control-radius) border border-(--grid-border) bg-(--grid-surface) text-xs text-(--grid-text)"
       onClick={(e) => e.stopPropagation()}
       onChange={async (e) => { setBusy(true); try { await onChange(e.target.value); } finally { setBusy(false); } }}>
       {options.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
@@ -67,7 +67,7 @@ export function renderCell(col: ColumnConfig, row: Row, ctx?: CellCtx): ReactNod
     case 'link': {
       if (!str) return <span className="text-slate-400">–</span>;
       const href = spec.href?.(row);
-      const cls = `block truncate text-[var(--grid-link)] hover:underline ${spec.bold ? 'font-semibold underline' : ''}`;
+      const cls = `block truncate text-(--grid-link) hover:underline ${spec.bold ? 'font-semibold underline' : ''}`;
       return href
         ? <a className={cls} href={href} title={str}>{str}</a>
         : <button type="button" className={`${cls} text-left`} title={str} onClick={(e) => { e.stopPropagation(); spec.onClick?.(row); }}>{str}</button>;
@@ -82,10 +82,10 @@ export function renderCell(col: ColumnConfig, row: Row, ctx?: CellCtx): ReactNod
       return (
         <div className="leading-tight">
           {spec.onClick ? (
-            <button type="button" className="block max-w-full truncate text-left font-semibold text-[var(--grid-link)] underline" title={str}
+            <button type="button" className="block max-w-full truncate text-left font-semibold text-(--grid-link) underline" title={str}
               onClick={(e) => { e.stopPropagation(); spec.onClick?.(row); }}>{str}</button>
           ) : (
-            <span className="block truncate font-semibold text-[var(--grid-link)] underline" title={str}>{str}</span>
+            <span className="block truncate font-semibold text-(--grid-link) underline" title={str}>{str}</span>
           )}
           {sub && <Badge text={sub} tone={spec.subTones?.[sub] ?? 'amber'} />}
         </div>
@@ -97,10 +97,10 @@ export function renderCell(col: ColumnConfig, row: Row, ctx?: CellCtx): ReactNod
     case 'dropdown':
       return <Dropdown label={col.header} value={str} options={spec.options} onChange={(v) => ctx?.save(row, col.id, v) ?? Promise.resolve()} />;
     case 'button':
-      return <button data-no-select type="button" className="rounded-[var(--grid-control-radius)] border border-[var(--grid-border)] bg-[var(--grid-surface)] px-2 py-0.5 text-[11px] text-[var(--grid-text)] hover:bg-[var(--grid-control-hover)]"
+      return <button data-no-select type="button" className="rounded-(--grid-control-radius) border border-(--grid-border) bg-(--grid-surface) px-2 py-0.5 text-[11px] text-(--grid-text) hover:bg-(--grid-control-hover)"
         onClick={(e) => { e.stopPropagation(); spec.onClick(row); }}>{spec.label}</button>;
     case 'icon':
-      return <button data-no-select type="button" aria-label={spec.label} title={spec.label} className="rounded-[var(--grid-control-radius)] p-0.5 text-[var(--grid-text-secondary)] hover:bg-[var(--grid-control-hover)]"
+      return <button data-no-select type="button" aria-label={spec.label} title={spec.label} className="rounded-(--grid-control-radius) p-0.5 text-(--grid-text-secondary) hover:bg-(--grid-control-hover)"
         onClick={(e) => { e.stopPropagation(); spec.onClick?.(row); }}>{spec.icon}</button>;
     case 'custom': return spec.render({ row, value });
   }

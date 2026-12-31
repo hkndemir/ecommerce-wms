@@ -27,7 +27,7 @@ function PriorityBulkForm({ ctx, submit, cancel }: { ctx: MenuContext; submit: (
       </label>
       <div className="flex justify-end gap-2 pt-1">
         <button type="button" onClick={cancel} className="rounded border border-slate-300 px-3 py-1 text-xs hover:bg-slate-100">Vazgeç</button>
-        <button type="submit" className="rounded bg-[var(--grid-accent)] px-3 py-1 text-xs font-semibold text-white">Uygula</button>
+        <button type="submit" className="rounded bg-(--grid-accent) px-3 py-1 text-xs font-semibold text-white">Uygula</button>
       </div>
     </form>
   );
