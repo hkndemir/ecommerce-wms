@@ -20,27 +20,28 @@ public static class LayoutAndExport
 {
     static readonly TimeZoneInfo Istanbul = TimeZoneInfo.FindSystemTimeZoneById("Europe/Istanbul");
     static readonly CultureInfo Tr = CultureInfo.GetCultureInfo("tr-TR");
-    static string User(HttpContext h) => h.Request.Headers["X-User"].FirstOrDefault() is { Length: > 0 and <= 100 } u ? u : "demo";
 
     public static void Map(RouteGroupBuilder g, GridDefinition def, NpgsqlDataSource ds)
     {
         g.MapGet("/layout", async (HttpContext http, CancellationToken ct) =>
         {
+            if (GridAuth.RequireUser(http, def.ReadRole, out var principal) is { } authErr) return authErr;
             await using var cmd = ds.CreateCommand("SELECT config FROM grid_user_configs WHERE user_id=@u AND screen_key=@s");
-            cmd.Parameters.AddWithValue("u", User(http));
+            cmd.Parameters.AddWithValue("u", principal!.UserId);
             cmd.Parameters.AddWithValue("s", def.Key);
             return await cmd.ExecuteScalarAsync(ct) is string json ? Results.Content(json, "application/json") : Results.NotFound();
         });
 
         g.MapPut("/layout", async (HttpContext http, CancellationToken ct) =>
         {
+            if (GridAuth.RequireUser(http, def.ReadRole, out var principal) is { } authErr) return authErr;
             using var doc = await JsonDocument.ParseAsync(http.Request.Body, cancellationToken: ct);
             var json = doc.RootElement.GetRawText();
             if (json.Length > 64_000) return Results.BadRequest(new { error = "Düzen çok büyük" });
             await using var cmd = ds.CreateCommand(
                 "INSERT INTO grid_user_configs(user_id, screen_key, config, updated_at) VALUES (@u,@s,@c,now()) " +
                 "ON CONFLICT (user_id, screen_key) DO UPDATE SET config = EXCLUDED.config, updated_at = now()");
-            cmd.Parameters.AddWithValue("u", User(http));
+            cmd.Parameters.AddWithValue("u", principal!.UserId);
             cmd.Parameters.AddWithValue("s", def.Key);
             cmd.Parameters.Add(new NpgsqlParameter("c", NpgsqlDbType.Jsonb) { Value = json });
             await cmd.ExecuteNonQueryAsync(ct);
@@ -49,8 +50,9 @@ public static class LayoutAndExport
 
         g.MapDelete("/layout", async (HttpContext http, CancellationToken ct) =>
         {
+            if (GridAuth.RequireUser(http, def.ReadRole, out var principal) is { } authErr) return authErr;
             await using var cmd = ds.CreateCommand("DELETE FROM grid_user_configs WHERE user_id=@u AND screen_key=@s");
-            cmd.Parameters.AddWithValue("u", User(http));
+            cmd.Parameters.AddWithValue("u", principal!.UserId);
             cmd.Parameters.AddWithValue("s", def.Key);
             await cmd.ExecuteNonQueryAsync(ct);
             return Results.NoContent();
@@ -59,6 +61,11 @@ public static class LayoutAndExport
         var qb = new GridQueryBuilder(def);
         g.MapPost("/export", async (ExportRequest req, HttpContext http) =>
         {
+            if (GridAuth.RequireRole(http, def.ExportRole) is { } authErr)
+            {
+                await authErr.ExecuteAsync(http);
+                return;
+            }
             var ct = http.RequestAborted;
             string where; List<NpgsqlParameter> prms;
             List<GridColumn> cols;
@@ -111,7 +118,8 @@ public static class LayoutAndExport
         string s = value switch
         {
             DateTimeOffset d => TimeZoneInfo.ConvertTime(d, Istanbul).ToString("dd.MM.yyyy HH:mm", Tr),
-            DateTime d => d.ToString("dd.MM.yyyy HH:mm", Tr),
+            DateTime d => ToIstanbul(d).ToString("dd.MM.yyyy HH:mm", Tr),
+            DateOnly d => d.ToString("dd.MM.yyyy", Tr),
             bool b => b ? "Evet" : "Hayır",
             decimal m => m.ToString(Tr),
             IFormattable f => f.ToString(null, Tr),
@@ -121,4 +129,11 @@ public static class LayoutAndExport
         if (s.IndexOfAny([';', '"', '\r', '\n']) >= 0) s = "\"" + s.Replace("\"", "\"\"") + "\"";
         return s;
     }
+
+    static DateTime ToIstanbul(DateTime d) => d.Kind switch
+    {
+        DateTimeKind.Utc => TimeZoneInfo.ConvertTimeFromUtc(d, Istanbul),
+        DateTimeKind.Local => TimeZoneInfo.ConvertTime(d, Istanbul),
+        _ => d,
+    };
 }

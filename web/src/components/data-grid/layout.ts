@@ -51,3 +51,19 @@ export function mergeLayout(saved: Partial<Layout> | null, config: GridConfig): 
     pageSize: size && [10, 25, 50, 100].includes(size) ? size : def.pageSize,
   };
 }
+
+/**
+ * Moves column `fromId` to the target slot of `toId` (arrayMove semantics):
+ * dragging rightward places `fromId` after `toId` (including the last slot);
+ * dragging leftward places `fromId` before `toId` (including the first slot).
+ */
+export function reorderColumns(order: string[], fromId: string, toId: string): string[] {
+  if (fromId === toId) return order;
+  const fromIdx = order.indexOf(fromId);
+  const toIdx = order.indexOf(toId);
+  if (fromIdx < 0 || toIdx < 0) return order;
+  const next = [...order];
+  const [moved] = next.splice(fromIdx, 1);
+  next.splice(toIdx, 0, moved);
+  return next;
+}

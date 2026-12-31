@@ -49,7 +49,7 @@ public static class ProductGrid
 
         g.MapPatch("/{id:long}", async (long id, CellPatch p, HttpContext http, CancellationToken ct) =>
         {
-            if (!BulkEndpoints.HasRole(http, "wms.operator")) return Results.Json(new { error = "Yetkiniz yok" }, statusCode: 403);
+            if (GridAuth.RequireRole(http, "wms.operator") is { } authErr) return authErr;
             if (p.Field != "isActive" || p.Value is not ("true" or "false"))
                 return Results.BadRequest(new { error = "Bu alan düzenlenemez veya değer geçersiz" });
             await using var cmd = ds.CreateCommand("UPDATE catalog_products SET is_active = @v, updated_at = now() WHERE id = @id");

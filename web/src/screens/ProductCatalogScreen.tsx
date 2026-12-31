@@ -65,8 +65,6 @@ export const productCatalogConfig: GridConfig = {
   ],
 };
 
-const DEMO_ROLES = ['wms.operator', 'wms.manager'];
-
-export function ProductCatalogScreen() {
-  return <DataGrid config={productCatalogConfig} roles={DEMO_ROLES} />;
+export function ProductCatalogScreen({ authToken, roles = [] }: { authToken?: string; roles?: string[] }) {
+  return <DataGrid config={productCatalogConfig} authToken={authToken} roles={roles} />;
 }

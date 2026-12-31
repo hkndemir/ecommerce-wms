@@ -21,7 +21,9 @@ public sealed record GridDefinition(
     string IdColumn,
     IReadOnlyList<GridColumn> Columns,
     IReadOnlyList<GridTab> Tabs,
-    string? TabColumn = null)
+    string? TabColumn = null,
+    string ReadRole = "wms.viewer",
+    string ExportRole = "wms.viewer")
 {
     public GridColumn? Find(string field) => Columns.FirstOrDefault(c => c.Field == field);
 }

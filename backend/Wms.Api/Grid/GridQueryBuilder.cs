@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.RegularExpressions;
 using Npgsql;
 
 namespace Wms.Api.Grid;
@@ -88,6 +89,99 @@ public sealed class GridQueryBuilder(GridDefinition def)
         };
     }
 
+    static readonly Regex DotThousandsRegex = new(@"^\d{1,3}(\.\d{3})+$", RegexOptions.Compiled);
+    static readonly Regex CommaThousandsRegex = new(@"^\d{1,3}(,\d{3})+$", RegexOptions.Compiled);
+    static readonly Regex DigitsRegex = new(@"^\d+$", RegexOptions.Compiled);
+
+    /// <summary>
+    /// Parses numeric filter inputs supporting both Turkish (100,50 / 1.250,50) and dot-decimal (100.50 / 1,250.50) formats
+    /// without silently stripping decimal commas as InvariantCulture thousands separators.
+    /// </summary>
+    public static decimal ParseNumber(string? raw)
+    {
+        var s = raw?.Trim();
+        if (string.IsNullOrEmpty(s)) throw new GridValidationException("Geçersiz sayı");
+
+        string sign = "";
+        if (s[0] is '+' or '-')
+        {
+            sign = s[0] == '-' ? "-" : "";
+            s = s[1..];
+        }
+        if (s.Length == 0) throw new GridValidationException("Geçersiz sayı");
+
+        int dotCount = 0, commaCount = 0;
+        for (int i = 0; i < s.Length; i++)
+        {
+            char ch = s[i];
+            if (ch == '.') dotCount++;
+            else if (ch == ',') commaCount++;
+            else if (ch is < '0' or > '9') throw new GridValidationException("Geçersiz sayı");
+        }
+
+        string normalized;
+        if (dotCount > 0 && commaCount > 0)
+        {
+            int lastDot = s.LastIndexOf('.');
+            int lastComma = s.LastIndexOf(',');
+            if (lastComma > lastDot)
+            {
+                // Turkish format: 1.250,50
+                if (commaCount != 1) throw new GridValidationException("Geçersiz sayı");
+                var intPart = s[..lastComma];
+                var fracPart = s[(lastComma + 1)..];
+                if (!DotThousandsRegex.IsMatch(intPart) || !DigitsRegex.IsMatch(fracPart))
+                    throw new GridValidationException("Geçersiz sayı");
+                normalized = intPart.Replace(".", "") + "." + fracPart;
+            }
+            else
+            {
+                // English format: 1,250.50
+                if (dotCount != 1) throw new GridValidationException("Geçersiz sayı");
+                var intPart = s[..lastDot];
+                var fracPart = s[(lastDot + 1)..];
+                if (!CommaThousandsRegex.IsMatch(intPart) || !DigitsRegex.IsMatch(fracPart))
+                    throw new GridValidationException("Geçersiz sayı");
+                normalized = intPart.Replace(",", "") + "." + fracPart;
+            }
+        }
+        else if (commaCount == 1)
+        {
+            int idx = s.IndexOf(',');
+            var intPart = s[..idx];
+            var fracPart = s[(idx + 1)..];
+            if (intPart.Length == 0 || fracPart.Length == 0)
+                throw new GridValidationException("Geçersiz sayı");
+            normalized = intPart + "." + fracPart;
+        }
+        else if (commaCount > 1)
+        {
+            if (!CommaThousandsRegex.IsMatch(s)) throw new GridValidationException("Geçersiz sayı");
+            normalized = s.Replace(",", "");
+        }
+        else if (dotCount == 1)
+        {
+            int idx = s.IndexOf('.');
+            var intPart = s[..idx];
+            var fracPart = s[(idx + 1)..];
+            if (intPart.Length == 0 || fracPart.Length == 0)
+                throw new GridValidationException("Geçersiz sayı");
+            normalized = s;
+        }
+        else if (dotCount > 1)
+        {
+            if (!DotThousandsRegex.IsMatch(s)) throw new GridValidationException("Geçersiz sayı");
+            normalized = s.Replace(".", "");
+        }
+        else
+        {
+            normalized = s;
+        }
+
+        return decimal.TryParse(sign + normalized, NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out var d)
+            ? d : throw new GridValidationException("Geçersiz sayı");
+    }
+
     static string NumberFilter(GridColumn c, FilterSpec f, Func<object, string> P)
     {
         var col = c.Sql;
@@ -96,15 +190,13 @@ public sealed class GridQueryBuilder(GridDefinition def)
             case "empty": return $"{col} IS NULL";
             case "notEmpty": return $"{col} IS NOT NULL";
         }
-        decimal Num(string? s) => decimal.TryParse(s, NumberStyles.Number, CultureInfo.InvariantCulture, out var d)
-            ? d : throw new GridValidationException("Geçersiz sayı");
-        if (f.Op == "between") return $"{col} BETWEEN {P(Num(f.Value))} AND {P(Num(f.Value2))}";
+        if (f.Op == "between") return $"{col} BETWEEN {P(ParseNumber(f.Value))} AND {P(ParseNumber(f.Value2))}";
         var op = f.Op switch
         {
             "eq" => "=", "ne" => "<>", "gt" => ">", "gte" => ">=", "lt" => "<", "lte" => "<=",
             _ => throw new GridValidationException($"Geçersiz sayı koşulu: {f.Op}")
         };
-        return $"{col} {op} {P(Num(f.Value))}";
+        return $"{col} {op} {P(ParseNumber(f.Value))}";
     }
 
     static string DateFilter(GridColumn c, FilterSpec f, Func<object, string> P)
@@ -163,20 +255,60 @@ public sealed class GridQueryBuilder(GridDefinition def)
         _ => throw new GridValidationException($"Geçersiz evet/hayır koşulu: {f.Op}")
     };
 
-    /// <summary>Builds ORDER BY using allowlisted columns, Turkish ICU collation, and a deterministic unique ID tie-breaker.</summary>
-    public string BuildOrderBy(GridQuery q)
+    /// <summary>
+    /// Builds ORDER BY using allowlisted columns, Turkish ICU collation, and a deterministic unique ID tie-breaker.
+    /// When reverse=true, produces the exact mathematical inverse total order (flipping ASC/DESC and NULLS LAST/FIRST).
+    /// </summary>
+    public string BuildOrderBy(GridQuery q, bool reverse = false)
     {
         var items = new List<string>();
         foreach (var s in q.Sort)
         {
             var col = def.Find(s.Field);
             if (col is null || !col.Sortable) throw new GridValidationException($"Geçersiz sıralama kolonu: {s.Field}");
-            var dir = s.Dir switch { "asc" => "ASC", "desc" => "DESC", _ => throw new GridValidationException("Geçersiz yön") };
-            var expr = col.Type == ColType.Text ? $"{col.Sql} COLLATE tr_icu" : col.Sql;
-            items.Add($"{expr} {dir} NULLS LAST");
+            var dir = s.Dir switch
+            {
+                "asc" => reverse ? "DESC" : "ASC",
+                "desc" => reverse ? "ASC" : "DESC",
+                _ => throw new GridValidationException("Geçersiz yön")
+            };
+            var nulls = reverse ? "NULLS FIRST" : "NULLS LAST";
+            var expr = col.Type is ColType.Text or ColType.List ? $"{col.Sql} COLLATE tr_icu" : col.Sql;
+            items.Add($"{expr} {dir} {nulls}");
         }
-        items.Add($"{def.IdColumn} DESC"); // Deterministic tie-breaker to prevent duplicate or skipped rows across pages
+        // Deterministic tie-breaker to prevent duplicate or skipped rows across pages
+        items.Add($"{def.IdColumn} {(reverse ? "ASC" : "DESC")}");
         return string.Join(", ", items);
+    }
+
+    public readonly record struct DeepPagePlan(int Take, long EffectiveOffset, bool Reverse);
+
+    /// <summary>
+    /// Computes an exact deep-pagination plan. When offset lies in the second half of the result set,
+    /// flips the sort order so jumping to the last page becomes OFFSET 0 LIMIT pageSize (Top-N heapsort or backward index scan).
+    /// </summary>
+    public static DeepPagePlan ComputeDeepPagePlan(long offset, int pageSize, long total)
+    {
+        if (offset >= total || total <= 0) return new DeepPagePlan(0, 0, false);
+        var take = (int)Math.Min(pageSize, total - offset);
+        if (offset > total / 2)
+        {
+            var revOffset = total - offset - take;
+            return new DeepPagePlan(take, revOffset, true);
+        }
+        return new DeepPagePlan(take, offset, false);
+    }
+
+    /// <summary>Builds a late-row-lookup (deferred join) query that sorts only IDs before fetching wide columns.</summary>
+    public string BuildDeferredPageSql(string where, string orderBy, int take, long offset, bool reverse)
+    {
+        var cols = string.Join(", ", def.Columns.Select(c => $"_t.{c.Sql} AS \"{c.Field}\""));
+        var finalDir = reverse ? "DESC" : "ASC";
+        return $"WITH _ids AS (" +
+               $"SELECT {def.IdColumn}, row_number() OVER () AS _rn FROM (" +
+               $"SELECT {def.IdColumn} FROM {def.Table} WHERE {where} ORDER BY {orderBy} LIMIT {take} OFFSET {offset}" +
+               $") _sub) " +
+               $"SELECT {cols} FROM _ids _p JOIN {def.Table} _t ON _t.{def.IdColumn} = _p.{def.IdColumn} ORDER BY _p._rn {finalDir}";
     }
 
     public static void ValidatePaging(GridQuery q)

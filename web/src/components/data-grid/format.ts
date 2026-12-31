@@ -1,18 +1,33 @@
 const nf = new Intl.NumberFormat('tr-TR');
-const p2 = (n: number) => String(n).padStart(2, '0');
+const istanbulParts = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Europe/Istanbul',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23',
+});
 
 export const formatNumber = (v: unknown) => (typeof v === 'number' ? nf.format(v) : v == null ? '' : String(v));
 
-export function formatDate(v: unknown): string {
-  if (!v) return '';
+function partsOf(v: unknown) {
+  if (!v) return null;
   const d = new Date(String(v));
-  if (isNaN(d.getTime())) return '';
-  return `${p2(d.getDate())}.${p2(d.getMonth() + 1)}.${d.getFullYear()}`;
+  if (isNaN(d.getTime())) return null;
+  const map: Record<string, string> = {};
+  for (const p of istanbulParts.formatToParts(d)) map[p.type] = p.value;
+  return map;
+}
+
+export function formatDate(v: unknown): string {
+  const p = partsOf(v);
+  if (!p) return '';
+  return `${p.day}.${p.month}.${p.year}`;
 }
 
 export function formatDateTime(v: unknown): string {
-  if (!v) return '';
-  const d = new Date(String(v));
-  if (isNaN(d.getTime())) return '';
-  return `${formatDate(v)} ${p2(d.getHours())}:${p2(d.getMinutes())}`;
+  const p = partsOf(v);
+  if (!p) return '';
+  return `${p.day}.${p.month}.${p.year} ${p.hour}:${p.minute}`;
 }

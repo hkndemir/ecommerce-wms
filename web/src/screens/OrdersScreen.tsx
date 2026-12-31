@@ -1,7 +1,37 @@
-import { Lock, ListChecks, XCircle } from 'lucide-react';
+import { useState } from 'react';
+import { Flag, Lock, ListChecks, XCircle } from 'lucide-react';
 import { DataGrid } from '../components/data-grid/DataGrid';
-import { formatDateTime } from '../components/data-grid/format';
-import type { GridConfig, Tone } from '../components/data-grid/types';
+import { formatDateTime, formatNumber } from '../components/data-grid/format';
+import type { GridConfig, MenuContext, Tone } from '../components/data-grid/types';
+
+function PriorityBulkForm({ ctx, submit, cancel }: { ctx: MenuContext; submit: (v: { priority: string; note: string }) => void; cancel: () => void }) {
+  const [priority, setPriority] = useState('Yüksek');
+  const [note, setNote] = useState('');
+  return (
+    <form className="space-y-3" onSubmit={(e) => { e.preventDefault(); submit({ priority, note: note.trim() }); }}>
+      <p className="text-xs text-slate-600">Seçili {formatNumber(ctx.count)} siparişin önceliği güncellenecek (sevk edilen ve iptal edilenler hariç).</p>
+      <label className="block text-xs font-medium text-slate-700">
+        Yeni öncelik
+        <select value={priority} onChange={(e) => setPriority(e.target.value)}
+          className="mt-1 h-8 w-full rounded border border-slate-300 bg-white px-2 text-xs">
+          <option value="Yüksek">Yüksek</option>
+          <option value="Normal">Normal</option>
+          <option value="Düşük">Düşük</option>
+        </select>
+      </label>
+      <label className="block text-xs font-medium text-slate-700">
+        Not (isteğe bağlı)
+        <input type="text" maxLength={500} value={note} onChange={(e) => setNote(e.target.value)}
+          placeholder="Örn. Acil kargo çıkışı"
+          className="mt-1 h-8 w-full rounded border border-slate-300 bg-white px-2 text-xs" />
+      </label>
+      <div className="flex justify-end gap-2 pt-1">
+        <button type="button" onClick={cancel} className="rounded border border-slate-300 px-3 py-1 text-xs hover:bg-slate-100">Vazgeç</button>
+        <button type="submit" className="rounded bg-[var(--grid-accent)] px-3 py-1 text-xs font-semibold text-white">Uygula</button>
+      </div>
+    </form>
+  );
+}
 
 const statusTones: Record<string, Tone> = {
   'Bekliyor': 'gray', 'Tahsis edildi': 'blue', 'İşlemde': 'purple', 'Stok yetersiz': 'red', 'Paketlendi': 'green',
@@ -33,6 +63,11 @@ export const ordersConfig: GridConfig = {
     },
     {
       type: 'submenu', id: 'more', label: 'İşlemler', items: [
+        {
+          id: 'set-priority', label: 'Öncelik değiştir…', permission: 'wms.operator', action: 'set-priority',
+          icon: <Flag className="h-3 w-3" />,
+          form: ({ ctx, submit, cancel }) => <PriorityBulkForm ctx={ctx} submit={submit} cancel={cancel} />,
+        },
         {
           id: 'cancel', label: 'Siparişi iptal et', style: 'danger', permission: 'wms.manager', action: 'cancel',
           icon: <XCircle className="h-3 w-3" />,
@@ -85,9 +120,6 @@ export const ordersConfig: GridConfig = {
   ],
 };
 
-// Demo roles; server enforces authorization via the X-Roles header
-const DEMO_ROLES = ['wms.operator', 'wms.manager'];
-
-export function OrdersScreen() {
-  return <DataGrid config={ordersConfig} roles={DEMO_ROLES} />;
+export function OrdersScreen({ authToken, roles = [] }: { authToken?: string; roles?: string[] }) {
+  return <DataGrid config={ordersConfig} authToken={authToken} roles={roles} />;
 }

@@ -23,13 +23,14 @@ Listeleme, arama, filtreleme, sıralama, sayım, toplu işlem ve akış (streami
 
 - **Sunucu Taraflı Veri Motoru (1M+ kayıt):** Tarayıcıya yalnızca aktif sayfaya ait veriler (10, 25, 50 veya 100 kayıt; sunucu 100 üstünü reddeder) gelir.
 - **Deterministik Çoklu Sıralama:** Başlığa tıklama `artan -> azalan -> sırasız` döngüsüyle çalışır; `Shift + tıklama` çoklu kolon sıralaması ekler. Eşit değerlerde sayfalar arasında kayıt tekrarı veya atlanması olmaması için her sıralamanın sonuna benzersiz ID (`id DESC`) eklenir.
-- **Türkçe Uyumu:** Büyük/küçük harfe duyarsız arama, `tr_lower()` fonksiyonu ve `pg_trgm` GIN index'leri ile `İ/i` ve `I/ı` eşleşmesini doğru yapar. Sıralama PostgreSQL ICU `tr-TR` collation (`tr_icu`) kullanır.
-- **Tip Bazlı Kolon Filtreleri:** Metin (`içerir`, `içermez`, `eşittir`, `ile başlar`, `ile biter`, `boş`, `dolu`), Sayı (`=`, `≠`, `>`, `≥`, `<`, `≤`, `arasında`, `boş`, `dolu`), Tarih/Tarih-Saat (`bugün`, `dün`, `son 7 gün`, `son 30 gün`, `bu ay`, `önce`, `sonra`, `arasında`, `boş`, `dolu`), Liste (çoklu seçim + hariç tut), Evet/Hayır (`tümü`, `evet`, `hayır`) ve sunucudan aramalı Lookup.
+- **Türkçe Uyumu:** Büyük/küçük harfe duyarsız arama, `tr_lower()` fonksiyonu ve `pg_trgm` GIN index'leri ile `İ/i` ve `I/ı` eşleşmesini doğru yapar. Hem metin hem liste kolonlarında sıralama PostgreSQL ICU `tr-TR` collation (`tr_icu`) kullanır; sayı filtreleri Türkçe virgüllü (`100,50`, `1.250,50`) ve noktalı (`100.50`) ondalıkları doğru ayrıştırır.
+- **Derin Sayfalama ve Index Hizalaması:** Tüm `DESC` index'leri `DESC NULLS LAST, id DESC` olarak hizalanmıştır (ilk yükleme ~2 ms p95). Derin sayfalarda (`offset >= 5.000`) `REPEATABLE READ` anlık görüntüsü içinde ters-sıra (flip-sort) + deferred join uygulanır; son sayfaya atlama tüm kolonlarda 1 sn altındadır.
+- **Tip Bazlı Kolon Filtreleri:** Metin, Sayı, Tarih/Tarih-Saat (değer girilmeden erken istek atmaz), Liste, Evet/Hayır ve sunucudan aramalı Lookup. Filtre pencereleri `document.body`'ye portal edilip ekran kenarlarına sıkıştırılır.
 - **Yarış Durumu ve Paralel Sayım:** Genel arama ~300 ms debounce ile çalışır. Yeni istek çıkınca eskisi `AbortController` ile iptal edilir. Toplam kayıt sayısı ayrı istekle paralel gelir, satırların görünmesini bekletmez.
-- **Hücre İçerikleri ve Güvenlik:** Hazır tipler (`text`, `number`, `date`, `datetime`, `link`, `badge`, `checkbox`, `dropdown`, `button`, `icon`, `progress`, `twoLine`) ve dışarıdan herhangi bir React bileşeni için `custom`. Hücre içi kontroller satır seçimini tetiklemez, değişiklik sunucuya `PATCH` ile kaydedilir, hata olursa eski değere döner. Tüm metinler React metin düğümü olarak basılır (XSS koruması).
-- **Ölçeklenebilir Satır Seçimi ve Toplu İşlemler:** Sayfa checkbox'ı, `Shift + tıklama` ile aralık seçimi ve sayfa seçilince çıkan *"Filtreye uyan N kaydın tümü seçilsin mi?"* önerisi. Tümünü seç durumunda ID listesi taşınmaz; `{ mode: "allMatching", query, excludedIds, expectedCount }` gönderilir. Sunucu işlem anında `expectedCount` farkı varsa `409` döner (yeniden onay), `X-Roles` ile yetkiyi doğrular (`403`) ve PostgreSQL advisory lock + `idempotencyKey` ile çift işlemi engeller.
-- **Kolon Yönetimi ve Kullanıcı Konfigürasyonu:** Sürükleyerek kolon sırası ve genişlik değiştirme, göster/gizle paneli, sola sabitleme (`sticky`), kullanıcı (`X-User`) ve ekran bazında sunucuda düzen saklama ve *"Varsayılana dön"*. Sonradan eklenen kolonlar sona eklenir, kaldırılan kolonlar yok sayılır.
-- **Akış (Streaming) CSV Dışa Aktarma:** Seçili kayıtlar veya filtreye uyan tüm kayıtlar, ekrandaki kolon sırası ve sıralamayla bellekte toplanmadan akışla üretilir. İşlem sürerken ekran kullanılabilir ve iptal edilebilir. UTF-8 BOM + `;` ayraç kullanılır ve `=`, `+`, `-`, `@` ile başlayan metinler formül enjeksiyonuna karşı kaçırılır.
+- **Hücre İçerikleri, Erişilebilirlik ve Tema:** Hazır tipler ve dışarıdan herhangi bir React bileşeni için `custom` desteği. Hücre içi kontroller satır seçimini tetiklemez, hata olursa geri alınır. Tüm metinler React metin düğümüdür (XSS korumalı). WAI-ARIA ok tuşlarıyla hücre gezinme (`Arrow`, `Home`/`End`, `Space`, `Enter`) ve 34 `--grid-*` CSS tema değişkeni içerir.
+- **Sunucu İmzalı JWT Yetkilendirme ve Ölçeklenebilir Toplu İşlemler:** Kimlik ve roller tüm okuma, düzen, CSV dışa aktarma, hücre düzenleme ve toplu işlem uçlarında yalnızca sunucu imzalı HS256 `Bearer` JWT token'dan doğrulanır (`POST /api/auth/login`, `GET /api/auth/me`); `X-Roles` / `X-User` yok sayılır. Toplu işlemler formlu değerleri (`BulkRequest.Values`), sayfalar arası `MenuContext`'i, `expectedCount` (`409`) kontrolünü, yanıt kaybında aynı `idempotencyKey` tekrarını ve 50.000'lik PK keyset parçalı güncellemeyi (`CommandTimeout = 300s`) destekler.
+- **Kolon Yönetimi ve Kullanıcı Konfigürasyonu:** `arrayMove` sürükle-bırak kolon sıralama, genişlik değiştirme, göster/gizle paneli, sola sabitleme (`sticky`), doğrulanmış JWT `sub` kullanıcısı ve ekran bazında sunucuda düzen saklama ve *"Varsayılana dön"*.
+- **Akış (Streaming) CSV Dışa Aktarma:** Seçili veya filtrelenmiş kayıtlar, ekrandaki kolon sırası, sıralama ve `Europe/Istanbul` saatleriyle bellekte toplanmadan akışla üretilir; UTF-8 BOM + `;` ayraç ve formül enjeksiyon koruması (`=`, `+`, `-`, `@`) içerir.
 - **Konfigürasyonla Kurulmuş İki Demo Ekranı:**
   1. **Siparişler (`orders`, 1.000.000 kayıt):** Örnek görsele uygun ana demo ekranı.
   2. **Ürün Kataloğu (`catalog-products`, 1.000.000 kayıt):** Bileşen kodu değiştirilmeden farklı kolonlar, sekmeler, özel React hücresi ve toplu işlemlerle kurulmuş ikinci demo ekranı.
@@ -76,10 +77,10 @@ docker compose up --build
 ## Testleri ve Performans Ölçümlerini Çalıştırma
 
 ```bash
-# Backend birim testleri (xUnit — 12 test)
+# Backend birim testleri (xUnit — 36 test)
 dotnet test backend/Wms.Api.Tests
 
-# Frontend birim, E2E bileşen, XSS ve 100x20 render testi (Vitest — 7 test)
+# Frontend birim, bileşen, XSS ve 100x20 render testi (Vitest — 19 test)
 npm test --prefix web
 
 # Entegrasyon ve kabul testleri (API :5050 üzerinde çalışırken)
@@ -87,7 +88,10 @@ python3 tests/integration/test_acceptance.py
 python3 tests/integration/test_layout_export.py
 python3 tests/integration/test_bulk.py
 
-# 1M kayıt p50/p95/max sunucu performans ölçümü
+# Gerçek headless Chrome uçtan uca (E2E) testleri (API :5050 ve Web :5173 çalışırken)
+node tests/e2e/run_e2e.mjs
+
+# 1M kayıt p50/p95/max + eşzamanlı sunucu performans ölçümü
 python3 scripts/perf_p95.py
 ```
 
@@ -99,14 +103,16 @@ python3 scripts/perf_p95.py
 
 | Metot ve Yol | Açıklama |
 |---|---|
-| `POST /query` | Sayfalı, sıralı ve filtreli satırlar (`pageSize ∈ {10,25,50,100}`). |
-| `POST /count` | Arama, filtre ve aktif sekmeye uyan toplam kayıt sayısı. |
-| `POST /tab-counts` | Arama ve kolon filtrelerine uyan sekme bazlı sayılar. |
-| `POST /bulk/{action}` | Idempotent toplu işlem (`ids` veya `allMatching + excludedIds + expectedCount`). `X-Roles` yetki kontrolü (`403`) ve sayı uyuşmazlığı kontrolü (`409`). |
-| `PATCH /{id}` | İzinli listedeki alanlar için hücre içi güncelleme. |
-| `GET / PUT / DELETE /layout` | Kullanıcı (`X-User`) ve ekran bazlı düzen okuma, kaydetme ve sıfırlama. |
-| `POST /export` | Akış (streaming) CSV dışa aktarma (`selected` veya `filtered`, UTF-8 BOM + `;`). |
-| `GET /lookups/{name}?q=` | Lookup kolonları için sunucuda arama (örn. `/orders/lookups/customers`). |
+| `POST /api/auth/login` | Sunucu imzalı HS256 JWT `Bearer` token üretir (`manager`, `operator`, `viewer`, `guest`). |
+| `GET /api/auth/me` | Aktif `Bearer` token'dan doğrulanmış kullanıcı ve rolleri döner. |
+| `POST /query` | Sayfalı, sıralı ve filtreli satırlar (`pageSize ∈ {10,25,50,100}`). `wms.viewer` gerektirir. |
+| `POST /count` | Arama, filtre ve aktif sekmeye uyan toplam kayıt sayısı. `wms.viewer` gerektirir. |
+| `POST /tab-counts` | Arama ve kolon filtrelerine uyan sekme bazlı sayılar. `wms.viewer` gerektirir. |
+| `POST /bulk/{action}` | Idempotent, formlu ve parçalı toplu işlem (`ids` veya `allMatching + excludedIds + expectedCount + values`). JWT rol kontrolü (`401`/`403`) ve sayı uyuşmazlığı kontrolü (`409`). |
+| `PATCH /{id}` | İzinli listedeki alanlar için hücre içi güncelleme. `wms.operator` gerektirir. |
+| `GET / PUT / DELETE /layout` | Doğrulanmış JWT kullanıcısı (`sub`) ve ekran bazlı düzen okuma, kaydetme ve sıfırlama. `wms.viewer` gerektirir. |
+| `POST /export` | Akış (streaming) CSV dışa aktarma (`selected` veya `filtered`, UTF-8 BOM + `;`, `Europe/Istanbul` saatleri). `wms.viewer` gerektirir. |
+| `GET /lookups/{name}?q=` | Lookup kolonları için sunucuda arama. `wms.viewer` gerektirir. |
 
 ---
 

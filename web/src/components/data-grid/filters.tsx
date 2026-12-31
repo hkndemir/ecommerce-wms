@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { ChevronDown, X } from 'lucide-react';
 import type { ColumnConfig, FilterValue, Option } from './types';
-import { apiUrl } from './useGridData';
+import { apiUrl, authHeaders } from './useGridData';
 
 const TEXT_OPS: Option[] = [
   { value: 'contains', label: 'İçerir' }, { value: 'notContains', label: 'İçermez' }, { value: 'equals', label: 'Eşittir' },
@@ -25,32 +26,73 @@ export interface FilterProps {
   col: ColumnConfig;
   value: FilterValue | undefined;
   onChange: (v: FilterValue | undefined) => void;
+  authToken?: string;
 }
 
-const inputCls = 'h-6 w-full min-w-0 rounded border border-slate-300 bg-white px-1.5 text-xs outline-none focus:border-[var(--grid-accent)]';
+const inputCls = 'h-6 w-full min-w-0 rounded-[var(--grid-control-radius)] border border-[var(--grid-border)] bg-[var(--grid-surface)] px-1.5 text-xs text-[var(--grid-text)] outline-none focus:border-[var(--grid-accent)]';
+
+const POPOVER_W = 224; // w-56
+const VIEWPORT_PAD = 8;
 
 function Popover({ trigger, children, active, compact }: { trigger: (open: boolean) => ReactNode; children: ReactNode; active?: boolean; compact?: boolean }) {
   const [open, setOpen] = useState(false);
-  const ref = useRef<HTMLDivElement>(null);
+  const [pos, setPos] = useState<{ left: number; top: number; maxHeight: number }>({ left: VIEWPORT_PAD, top: 0, maxHeight: 320 });
+  const triggerRef = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  const updatePos = useCallback(() => {
+    const el = triggerRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const vw = window.innerWidth || 1024;
+    const vh = window.innerHeight || 768;
+    const maxLeft = Math.max(VIEWPORT_PAD, vw - POPOVER_W - VIEWPORT_PAD);
+    const left = Math.max(VIEWPORT_PAD, Math.min(rect.left, maxLeft));
+    const top = Math.min(rect.bottom + 4, Math.max(VIEWPORT_PAD, vh - 160));
+    const maxHeight = Math.max(160, vh - top - VIEWPORT_PAD);
+    setPos({ left, top, maxHeight });
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    updatePos();
+    window.addEventListener('resize', updatePos);
+    window.addEventListener('scroll', updatePos, true);
+    return () => {
+      window.removeEventListener('resize', updatePos);
+      window.removeEventListener('scroll', updatePos, true);
+    };
+  }, [open, updatePos]);
+
   useEffect(() => {
     if (!open) return;
-    const h = (e: MouseEvent) => { if (!ref.current?.contains(e.target as Node)) setOpen(false); };
+    const h = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (!triggerRef.current?.contains(target) && !menuRef.current?.contains(target)) setOpen(false);
+    };
     const k = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false); };
     document.addEventListener('mousedown', h);
     document.addEventListener('keydown', k);
     return () => { document.removeEventListener('mousedown', h); document.removeEventListener('keydown', k); };
   }, [open]);
+
   return (
-    <div ref={ref} className={`relative min-w-0 ${compact ? 'w-5 shrink-0' : 'flex-1'}`}>
+    <div ref={triggerRef} className={`relative min-w-0 ${compact ? 'w-5 shrink-0' : 'flex-1'}`}>
       <button type="button" aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen((o) => !o)}
-        className={`flex h-6 w-full items-center justify-between gap-1 rounded border ${compact ? 'px-0.5' : 'px-1.5'} text-left text-xs ${active ? 'border-[var(--grid-accent)] bg-[var(--grid-filter-active)]' : 'border-slate-300 bg-white'}`}>
+        className={`flex h-6 w-full items-center justify-between gap-1 rounded-[var(--grid-control-radius)] border ${compact ? 'px-0.5' : 'px-1.5'} text-left text-xs text-[var(--grid-text)] ${active ? 'border-[var(--grid-accent)] bg-[var(--grid-filter-active)]' : 'border-[var(--grid-border)] bg-[var(--grid-surface)]'}`}>
         {trigger(open)}
-        <ChevronDown className="h-3 w-3 shrink-0 text-slate-400" />
+        <ChevronDown className="h-3 w-3 shrink-0 text-[var(--grid-text-muted)]" />
       </button>
-      {open && (
-        <div role="dialog" className="absolute right-0 top-7 z-40 w-56 rounded-md border border-slate-300 bg-white p-2 text-xs shadow-lg">
+      {open && createPortal(
+        <div
+          ref={menuRef}
+          role="dialog"
+          style={{ position: 'fixed', left: pos.left, top: pos.top, width: POPOVER_W, maxHeight: pos.maxHeight }}
+          className="z-50 overflow-auto rounded-[var(--grid-radius)] border border-[var(--grid-border)] bg-[var(--grid-surface)] p-2 text-xs text-[var(--grid-text)] shadow-lg"
+        >
           {children}
-        </div>
+        </div>,
+        document.body,
       )}
     </div>
   );
@@ -110,32 +152,65 @@ function TextNumberFilter({ col, value, onChange }: FilterProps) {
   );
 }
 
-const toLocalInput = (iso?: string) => (iso ? iso.slice(0, 16) : '');
+const toLocalInput = (iso?: string) => {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return '';
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+};
 
 function DateFilter({ col, value, onChange }: FilterProps) {
-  const op = value?.op;
-  const needsVal = op === 'before' || op === 'after' || op === 'between';
-  const [a, setA] = useState('');
-  const [b, setB] = useState('');
-  useEffect(() => { setA(toLocalInput(value?.value)); setB(toLocalInput(value?.value2)); }, [value?.value, value?.value2]);
-  const iso = (s: string) => (s ? new Date(s).toISOString() : undefined);
-  const commit = (o: string, x: string, y: string) => {
-    if (o === 'between') { if (x && y) onChange({ op: o, value: iso(x), value2: iso(y) }); }
-    else if (x) onChange({ op: o, value: iso(x) });
+  const [draftOp, setDraftOp] = useState<string | undefined>(value?.op);
+  const [a, setA] = useState(() => toLocalInput(value?.value));
+  const [b, setB] = useState(() => toLocalInput(value?.value2));
+  const needsVal = draftOp === 'before' || draftOp === 'after' || draftOp === 'between';
+
+  useEffect(() => {
+    if (!value) { setDraftOp(undefined); setA(''); setB(''); }
+    else { setDraftOp(value.op); setA(toLocalInput(value.value)); setB(toLocalInput(value.value2)); }
+  }, [value]);
+
+  const iso = (s: string) => {
+    if (!s) return undefined;
+    const d = new Date(s);
+    return isNaN(d.getTime()) ? undefined : d.toISOString();
   };
+
+  const commit = (o: string, x: string, y: string) => {
+    if (o === 'between') {
+      const ix = iso(x), iy = iso(y);
+      if (ix && iy) onChange({ op: o, value: ix, value2: iy });
+    } else {
+      const ix = iso(x);
+      if (ix) onChange({ op: o, value: ix });
+    }
+  };
+
+  const pickOp = (o: string) => {
+    setDraftOp(o);
+    if (NO_VALUE.has(o)) {
+      setA(''); setB('');
+      onChange({ op: o });
+    } else {
+      // Do not send an incomplete filter before required date input(s) are filled
+      commit(o, a, b);
+    }
+  };
+
   return (
     <Popover active={!!value} trigger={() => <span className="truncate">{value ? label(DATE_OPS, value.op) : 'Tümü'}</span>}>
       <div className="flex flex-col">
-        <button type="button" className="rounded px-2 py-1 text-left hover:bg-slate-100" onClick={() => onChange(undefined)}>Tümü</button>
+        <button type="button" className="rounded px-2 py-1 text-left hover:bg-slate-100" onClick={() => { setDraftOp(undefined); setA(''); setB(''); onChange(undefined); }}>Tümü</button>
         {DATE_OPS.map((o) => (
-          <button key={o.value} type="button" className={`rounded px-2 py-1 text-left hover:bg-slate-100 ${op === o.value ? 'bg-slate-100 font-semibold' : ''}`}
-            onClick={() => onChange({ op: o.value })}>{o.label}</button>
+          <button key={o.value} type="button" className={`rounded px-2 py-1 text-left hover:bg-slate-100 ${draftOp === o.value ? 'bg-slate-100 font-semibold' : ''}`}
+            onClick={() => pickOp(o.value)}>{o.label}</button>
         ))}
       </div>
       {needsVal && (
         <div className="mt-2 space-y-1">
-          <input type="datetime-local" className={inputCls} aria-label={`${col.header} başlangıç`} value={a} onChange={(e) => { setA(e.target.value); commit(op!, e.target.value, b); }} />
-          {op === 'between' && <input type="datetime-local" className={inputCls} aria-label={`${col.header} bitiş`} value={b} onChange={(e) => { setB(e.target.value); commit(op!, a, e.target.value); }} />}
+          <input type="datetime-local" className={inputCls} aria-label={`${col.header} başlangıç`} value={a} onChange={(e) => { setA(e.target.value); commit(draftOp!, e.target.value, b); }} />
+          {draftOp === 'between' && <input type="datetime-local" className={inputCls} aria-label={`${col.header} bitiş`} value={b} onChange={(e) => { setB(e.target.value); commit(draftOp!, a, e.target.value); }} />}
         </div>
       )}
     </Popover>
@@ -174,7 +249,7 @@ function BoolFilter({ col, value, onChange }: FilterProps) {
 }
 
 /** Remote lookup filter: queries the server as the user types and caches selected display names. */
-function LookupFilter({ col, value, onChange }: FilterProps) {
+function LookupFilter({ col, value, onChange, authToken }: FilterProps) {
   const [q, setQ] = useState('');
   const [items, setItems] = useState<{ id: number; name: string }[]>([]);
   const names = useRef<Record<string, string>>({});
@@ -183,12 +258,16 @@ function LookupFilter({ col, value, onChange }: FilterProps) {
     if (!col.lookup) return;
     const ac = new AbortController();
     const t = setTimeout(() => {
-      fetch(`${apiUrl(col.lookup!.url)}?q=${encodeURIComponent(q)}`, { signal: ac.signal })
-        .then((r) => r.json()).then((d) => { d.forEach((i: { id: number; name: string }) => (names.current[String(i.id)] = i.name)); setItems(d); })
+      fetch(`${apiUrl(col.lookup!.url)}?q=${encodeURIComponent(q)}`, {
+        headers: authHeaders(authToken),
+        signal: ac.signal,
+      })
+        .then((r) => (r.ok ? r.json() : []))
+        .then((d) => { d.forEach((i: { id: number; name: string }) => (names.current[String(i.id)] = i.name)); setItems(d); })
         .catch(() => {});
     }, 300);
     return () => { clearTimeout(t); ac.abort(); };
-  }, [q, col.lookup]);
+  }, [q, col.lookup, authToken]);
   const toggle = (id: string) => {
     const n = new Set(sel); n.has(id) ? n.delete(id) : n.add(id);
     onChange(n.size ? { op: 'in', values: [...n] } : undefined);

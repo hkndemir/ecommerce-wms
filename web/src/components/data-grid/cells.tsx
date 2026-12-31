@@ -22,10 +22,10 @@ export function Badge({ text, tone = 'gray' }: { text: string; tone?: Tone }) {
 export function Progress({ pct, label }: { pct: number; label?: string }) {
   return (
     <div className="w-full" title={label}>
-      <div className="h-1.5 w-full rounded bg-slate-200" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
+      <div className="h-1.5 w-full rounded bg-[var(--grid-border-subtle)]" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
         <div className="h-1.5 rounded bg-[var(--grid-accent)]" style={{ width: `${Math.max(0, Math.min(100, pct))}%` }} />
       </div>
-      {label && <div className="mt-0.5 truncate text-[10px] text-slate-500">{label}</div>}
+      {label && <div className="mt-0.5 truncate text-[10px] text-[var(--grid-text-muted)]">{label}</div>}
     </div>
   );
 }
@@ -45,7 +45,7 @@ export interface CellCtx { save: (row: Row, field: string, value: string) => Pro
 function Dropdown({ value, options, onChange, label }: { value: string; options: { value: string; label: string }[]; onChange: (v: string) => Promise<void>; label: string }) {
   const [busy, setBusy] = useState(false);
   return (
-    <select data-no-select aria-label={label} disabled={busy} value={value} className="h-6 w-full rounded border border-slate-300 bg-white text-xs"
+    <select data-no-select aria-label={label} disabled={busy} value={value} className="h-6 w-full rounded-[var(--grid-control-radius)] border border-[var(--grid-border)] bg-[var(--grid-surface)] text-xs text-[var(--grid-text)]"
       onClick={(e) => e.stopPropagation()}
       onChange={async (e) => { setBusy(true); try { await onChange(e.target.value); } finally { setBusy(false); } }}>
       {options.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
@@ -97,10 +97,10 @@ export function renderCell(col: ColumnConfig, row: Row, ctx?: CellCtx): ReactNod
     case 'dropdown':
       return <Dropdown label={col.header} value={str} options={spec.options} onChange={(v) => ctx?.save(row, col.id, v) ?? Promise.resolve()} />;
     case 'button':
-      return <button data-no-select type="button" className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] hover:bg-slate-100"
+      return <button data-no-select type="button" className="rounded-[var(--grid-control-radius)] border border-[var(--grid-border)] bg-[var(--grid-surface)] px-2 py-0.5 text-[11px] text-[var(--grid-text)] hover:bg-[var(--grid-control-hover)]"
         onClick={(e) => { e.stopPropagation(); spec.onClick(row); }}>{spec.label}</button>;
     case 'icon':
-      return <button data-no-select type="button" aria-label={spec.label} title={spec.label} className="rounded p-0.5 hover:bg-slate-200"
+      return <button data-no-select type="button" aria-label={spec.label} title={spec.label} className="rounded-[var(--grid-control-radius)] p-0.5 text-[var(--grid-text-secondary)] hover:bg-[var(--grid-control-hover)]"
         onClick={(e) => { e.stopPropagation(); spec.onClick?.(row); }}>{spec.icon}</button>;
     case 'custom': return spec.render({ row, value });
   }

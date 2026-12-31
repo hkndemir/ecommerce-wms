@@ -46,7 +46,29 @@ export interface ColumnConfig {
 
 // ---- Top toolbar menu ----
 export type SelectionRule = 'none' | 'one' | 'atLeastOne';
-export interface MenuContext { count: number; mode: 'ids' | 'all'; rows: Row[] }
+
+export interface ServerQueryPayload {
+  page?: number;
+  pageSize?: number;
+  sort?: { field: string; dir: 'asc' | 'desc' }[];
+  search?: string;
+  tab?: string;
+  filters: ({ field: string } & FilterValue)[];
+}
+
+export type SelectionPayload =
+  | { mode: 'ids'; ids: number[] }
+  | { mode: 'allMatching'; query: ServerQueryPayload; excludedIds: number[]; expectedCount: number };
+
+export interface MenuContext {
+  count: number;
+  mode: 'ids' | 'all';
+  rows: Row[];                 // Selected rows on the currently visible page
+  selectedIds: number[];       // All selected IDs across all pages (when mode === 'ids')
+  excludedIds: number[];       // All excluded IDs across all pages (when mode === 'all')
+  selection: SelectionPayload; // Canonical server-ready selection (IDs or filter query + excludedIds)
+  query: GridQueryState;       // Active search, tab, filters, sort, and paging state
+}
 
 export interface MenuButton {
   type?: 'button';
@@ -58,7 +80,7 @@ export interface MenuButton {
   selection?: SelectionRule;                 // Default 'atLeastOne'
   isEnabled?: (ctx: MenuContext) => boolean; // Custom enabled predicate
   confirm?: { title: string; message: (count: number) => string };
-  form?: (api: { submit: (values: unknown) => void; cancel: () => void }) => ReactNode;
+  form?: (api: { ctx: MenuContext; submit: (values: unknown) => void; cancel: () => void }) => ReactNode;
   action?: string;                           // Server bulk action key: POST {baseUrl}/bulk/{action}
   run?: (ctx: MenuContext & { values?: unknown }) => Promise<void> | void; // Custom client handler
 }

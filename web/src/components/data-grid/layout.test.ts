@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { defaultLayout, mergeLayout } from './layout';
+import { defaultLayout, mergeLayout, reorderColumns } from './layout';
 import { formatDate, formatDateTime, formatNumber } from './format';
 import type { GridConfig } from './types';
 
@@ -49,5 +49,15 @@ describe('format', () => {
     expect(formatNumber(1248)).toBe('1.248');
     expect(formatDate('2026-12-09T11:02:00Z')).toMatch(/^\d{2}\.\d{2}\.\d{4}$/);
     expect(formatDateTime('2026-12-09T11:02:00Z')).toMatch(/^\d{2}\.\d{2}\.\d{4} \d{2}:\d{2}$/);
+  });
+});
+
+describe('reorderColumns', () => {
+  it('swaps with the right neighbor and supports dragging to the last or first slot', () => {
+    expect(reorderColumns(['a', 'b', 'c', 'd'], 'a', 'b')).toEqual(['b', 'a', 'c', 'd']);
+    expect(reorderColumns(['a', 'b', 'c', 'd'], 'a', 'd')).toEqual(['b', 'c', 'd', 'a']);
+    expect(reorderColumns(['a', 'b', 'c', 'd'], 'd', 'c')).toEqual(['a', 'b', 'd', 'c']);
+    expect(reorderColumns(['a', 'b', 'c', 'd'], 'd', 'a')).toEqual(['d', 'a', 'b', 'c']);
+    expect(reorderColumns(['a', 'b', 'c', 'd'], 'b', 'b')).toEqual(['a', 'b', 'c', 'd']);
   });
 });

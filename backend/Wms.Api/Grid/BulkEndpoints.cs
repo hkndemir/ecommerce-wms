@@ -18,13 +18,22 @@ public sealed class BulkRequest
     public SelectionSpec Selection { get; set; } = new();
     public string IdempotencyKey { get; set; } = "";
     public bool ConfirmCountChange { get; set; }
+    public JsonElement? Values { get; set; }
 }
 
 /// <summary>Bulk action descriptor: eligible rows are updated via SetSql; remaining selected rows are reported as failed.</summary>
-public sealed record BulkAction(string Key, string Role, string EligibleSql, string SetSql);
+public sealed record BulkAction(
+    string Key,
+    string Role,
+    string EligibleSql,
+    string SetSql,
+    Action<JsonElement?, List<NpgsqlParameter>>? BindValues = null);
 
 public static class BulkEndpoints
 {
+    public const int BulkBatchSize = 50_000;
+    public const int BulkCommandTimeoutSeconds = 300;
+
     public static void Map(RouteGroupBuilder g, GridDefinition def, NpgsqlDataSource ds, IEnumerable<BulkAction> actions)
     {
         var qb = new GridQueryBuilder(def);
@@ -33,7 +42,7 @@ public static class BulkEndpoints
         g.MapPost("/bulk/{action}", async (string action, BulkRequest req, HttpContext http, CancellationToken ct) =>
         {
             if (!map.TryGetValue(action, out var act)) return Results.NotFound(new { error = "Bilinmeyen işlem" });
-            if (!HasRole(http, act.Role)) return Results.Json(new { error = "Bu işlem için yetkiniz yok" }, statusCode: 403);
+            if (GridAuth.RequireRole(http, act.Role) is { } authErr) return authErr;
             if (string.IsNullOrWhiteSpace(req.IdempotencyKey) || req.IdempotencyKey.Length > 100)
                 return Results.BadRequest(new { error = "idempotencyKey gerekli" });
 
@@ -43,7 +52,7 @@ public static class BulkEndpoints
                 await using var tx = await conn.BeginTransactionAsync(ct);
 
                 // Serialize concurrent retries with the same key; subsequent calls return the stored response
-                await using (var lk = new NpgsqlCommand("SELECT pg_advisory_xact_lock(hashtext(@k))", conn, tx))
+                await using (var lk = new NpgsqlCommand("SELECT pg_advisory_xact_lock(hashtext(@k))", conn, tx) { CommandTimeout = BulkCommandTimeoutSeconds })
                 {
                     lk.Parameters.AddWithValue("k", $"{def.Key}:{act.Key}:{req.IdempotencyKey}");
                     await lk.ExecuteNonQueryAsync(ct);
@@ -56,9 +65,11 @@ public static class BulkEndpoints
                 }
 
                 var (selWhere, prms) = SelectionWhere(qb, def, req.Selection);
+                var valueParams = new List<NpgsqlParameter>();
+                act.BindValues?.Invoke(req.Values, valueParams);
 
                 long selected;
-                await using (var c = new NpgsqlCommand($"SELECT count(*) FROM {def.Table} WHERE {selWhere}", conn, tx))
+                await using (var c = new NpgsqlCommand($"SELECT count(*) FROM {def.Table} WHERE {selWhere}", conn, tx) { CommandTimeout = BulkCommandTimeoutSeconds })
                 {
                     c.Parameters.AddRange(Clone(prms));
                     selected = (long)(await c.ExecuteScalarAsync(ct))!;
@@ -67,11 +78,46 @@ public static class BulkEndpoints
                 if (req.Selection.Mode == "allMatching" && req.Selection.ExpectedCount != selected && !req.ConfirmCountChange)
                     return Results.Json(new { error = "count-mismatch", expected = req.Selection.ExpectedCount, actual = selected }, statusCode: 409);
 
-                long updated;
-                await using (var u = new NpgsqlCommand($"UPDATE {def.Table} SET {act.SetSql} WHERE ({selWhere}) AND ({act.EligibleSql})", conn, tx))
+                long updated = 0;
+                if (selected > 0)
                 {
-                    u.Parameters.AddRange(Clone(prms));
-                    updated = await u.ExecuteNonQueryAsync(ct);
+                    if (selected <= BulkBatchSize || req.Selection.Mode == "ids")
+                    {
+                        await using var u = new NpgsqlCommand($"UPDATE {def.Table} SET {act.SetSql} WHERE ({selWhere}) AND ({act.EligibleSql})", conn, tx)
+                        {
+                            CommandTimeout = BulkCommandTimeoutSeconds
+                        };
+                        u.Parameters.AddRange(Clone(prms));
+                        u.Parameters.AddRange(Clone(valueParams));
+                        updated = await u.ExecuteNonQueryAsync(ct);
+                    }
+                    else
+                    {
+                        // Process very large selections (e.g. 1M rows) in deterministic PK-ordered keyset batches
+                        // inside the same atomic transaction so no single statement hits a 30s timeout.
+                        long? lastId = null;
+                        while (true)
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            var batchSql = BuildBatchedUpdateSql(def, act, selWhere, lastId.HasValue);
+                            await using var u = new NpgsqlCommand(batchSql, conn, tx)
+                            {
+                                CommandTimeout = BulkCommandTimeoutSeconds
+                            };
+                            u.Parameters.AddRange(Clone(prms));
+                            u.Parameters.AddRange(Clone(valueParams));
+                            u.Parameters.AddWithValue("b_limit", BulkBatchSize);
+                            if (lastId.HasValue) u.Parameters.AddWithValue("b_after", lastId.Value);
+
+                            await using var r = await u.ExecuteReaderAsync(ct);
+                            if (!await r.ReadAsync(ct)) break;
+                            var batchCount = r.GetInt64(0);
+                            if (batchCount == 0) break;
+                            updated += batchCount;
+                            if (batchCount < BulkBatchSize || await r.IsDBNullAsync(1, ct)) break;
+                            lastId = r.GetInt64(1);
+                        }
+                    }
                 }
 
                 var result = new { selected, updated, failed = selected - updated };
@@ -86,11 +132,34 @@ public static class BulkEndpoints
                 return Results.Content(json, "application/json");
             }
             catch (GridValidationException ex) { return Results.BadRequest(new { error = ex.Message }); }
+            catch (OperationCanceledException) when (http.RequestAborted.IsCancellationRequested)
+            {
+                return Results.StatusCode(499);
+            }
+            catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.QueryCanceled)
+            {
+                return Results.Json(new { error = "Toplu işlem zaman aşımına uğradı; hiçbir kayıt değiştirilmedi." }, statusCode: 504);
+            }
+            catch (NpgsqlException ex) when (ex.InnerException is TimeoutException)
+            {
+                return Results.Json(new { error = "Toplu işlem zaman aşımına uğradı; hiçbir kayıt değiştirilmedi." }, statusCode: 504);
+            }
         });
     }
 
-    public static bool HasRole(HttpContext http, string role) =>
-        http.Request.Headers["X-Roles"].ToString().Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).Contains(role);
+    public static string BuildBatchedUpdateSql(GridDefinition def, BulkAction act, string selWhere, bool hasCursor)
+    {
+        var cursorSql = hasCursor ? $"{def.IdColumn} > @b_after AND " : "";
+        return $"WITH batch AS (" +
+               $"SELECT {def.IdColumn} AS _bid FROM {def.Table} " +
+               $"WHERE {cursorSql}({selWhere}) AND ({act.EligibleSql}) " +
+               $"ORDER BY {def.IdColumn} ASC LIMIT @b_limit" +
+               $"), upd AS (" +
+               $"UPDATE {def.Table} SET {act.SetSql} " +
+               $"WHERE {def.IdColumn} IN (SELECT _bid FROM batch) " +
+               $"RETURNING {def.IdColumn}" +
+               $") SELECT count(*), max({def.IdColumn}) FROM upd";
+    }
 
     /// <summary>Builds the selection predicate without transferring all IDs: supports filter + excludedIds or bounded explicit ID arrays.</summary>
     public static (string where, List<NpgsqlParameter> prms) SelectionWhere(GridQueryBuilder qb, GridDefinition def, SelectionSpec s)

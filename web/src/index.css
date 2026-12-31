@@ -1,20 +1,58 @@
 @import "tailwindcss";
 
-/* Data-grid theme tokens: colors, typography, and spacing */
+/* Data-grid theme tokens: typography, spacing/geometry, surfaces, borders, text, interactive and semantic states */
 :root {
+  /* Typography & layout geometry */
+  --grid-font-family: inherit;
   --grid-font-size: 12px;
-  --grid-accent: #1e3a8a;
-  --grid-link: #1d4ed8;
+  --grid-row-height: 30px;
+  --grid-header-height: 28px;
+  --grid-cell-px: 8px;
+  --grid-toolbar-px: 12px;
+  --grid-toolbar-py: 8px;
+  --grid-radius: 6px;
+  --grid-control-radius: 4px;
+
+  /* Surfaces & borders */
+  --grid-surface: #ffffff;
+  --grid-surface-subtle: #f8fafc;
   --grid-header-bg: #f1f5f9;
   --grid-toolbar-bg: #fefce8;
+  --grid-border: #cbd5e1;
+  --grid-border-subtle: #e2e8f0;
+  --grid-row-border: #f1f5f9;
+  --grid-control-hover: #f1f5f9;
+
+  /* Text */
+  --grid-text: #0f172a;
+  --grid-text-secondary: #334155;
+  --grid-text-muted: #64748b;
+
+  /* Interactive & row states */
+  --grid-accent: #1e3a8a;
+  --grid-accent-fg: #ffffff;
+  --grid-link: #1d4ed8;
   --grid-row-hover: #eef2ff;
   --grid-row-selected: #fef9c3;
   --grid-row-selected-hover: #fde68a;
   --grid-filter-active: #fff7d6;
+  --grid-focus-ring: #2563eb;
+
+  /* Semantic feedback */
+  --grid-danger: #e11d48;
+  --grid-danger-text: #be123c;
+  --grid-danger-bg: #fff1f2;
+  --grid-danger-border: #fda4af;
+  --grid-warn-text: #b45309;
+  --grid-warn-bg: #fffbeb;
+  --grid-warn-border: #fde68a;
+  --grid-success-text: #065f46;
+  --grid-success-bg: #ecfdf5;
+  --grid-success-border: #6ee7b7;
 }
 
 /* Opaque backgrounds for left-pinned sticky cells during horizontal scroll */
-.dg-row td.dg-pin { background: #fff; }
+.dg-row td.dg-pin { background: var(--grid-surface); }
 .dg-row:hover td.dg-pin { background: var(--grid-row-hover); }
 .dg-row[aria-selected="true"] td.dg-pin { background: var(--grid-row-selected); }
 .dg-row[aria-selected="true"]:hover td.dg-pin { background: var(--grid-row-selected-hover); }

@@ -58,15 +58,20 @@ JOIN customers c ON c.id = s.cid;
 COMMIT;
 
 -- Build indexes after bulk load for faster creation.
--- Sorting and pagination indexes (unique id tie-breaker appended to every order):
-CREATE INDEX IF NOT EXISTS ix_orders_order_date   ON orders (order_date DESC, id DESC);
-CREATE INDEX IF NOT EXISTS ix_orders_created_at   ON orders (created_at DESC, id DESC);
-CREATE INDEX IF NOT EXISTS ix_orders_status       ON orders (status, order_date DESC, id DESC);
+-- Sorting and pagination indexes match GridQueryBuilder's exact NULLS LAST + id DESC tie-breaker:
+DROP INDEX IF EXISTS ix_orders_order_date;
+CREATE INDEX ix_orders_order_date   ON orders (order_date DESC NULLS LAST, id DESC);
+DROP INDEX IF EXISTS ix_orders_created_at;
+CREATE INDEX ix_orders_created_at   ON orders (created_at DESC NULLS LAST, id DESC);
+DROP INDEX IF EXISTS ix_orders_status;
+CREATE INDEX ix_orders_status       ON orders (status, order_date DESC NULLS LAST, id DESC);
 CREATE INDEX IF NOT EXISTS ix_orders_channel      ON orders (channel);
 CREATE INDEX IF NOT EXISTS ix_orders_carrier      ON orders (carrier);
 CREATE INDEX IF NOT EXISTS ix_orders_customer_id  ON orders (customer_id);
-CREATE INDEX IF NOT EXISTS ix_orders_order_no     ON orders (order_no COLLATE tr_icu, id);
-CREATE INDEX IF NOT EXISTS ix_orders_cutoff       ON orders (cutoff_at, id);
+DROP INDEX IF EXISTS ix_orders_order_no;
+CREATE INDEX ix_orders_order_no     ON orders (order_no COLLATE tr_icu ASC NULLS LAST, id DESC);
+DROP INDEX IF EXISTS ix_orders_cutoff;
+CREATE INDEX ix_orders_cutoff       ON orders (cutoff_at ASC NULLS LAST, id DESC);
 -- Trigram GIN indexes for Turkish case-insensitive "contains" search:
 CREATE INDEX IF NOT EXISTS ix_orders_order_no_trgm  ON orders USING gin (tr_lower(order_no) gin_trgm_ops);
 CREATE INDEX IF NOT EXISTS ix_orders_chan_no_trgm   ON orders USING gin (tr_lower(channel_order_no) gin_trgm_ops);

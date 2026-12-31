@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Npgsql;
 
 namespace Wms.Api.Grid;
@@ -54,6 +55,9 @@ public static class OrderGrid
             new BulkAction("reserve", "wms.operator", "status = 'Bekliyor'", "status = 'Tahsis edildi'"),
             new BulkAction("create-workorder", "wms.operator", "status = 'Tahsis edildi' AND work_order_no IS NULL",
                 "status = 'İşlemde', work_order_no = 'WO-' || lpad(id::text, 7, '0')"),
+            new BulkAction("set-priority", "wms.operator", "status NOT IN ('Sevk edildi','İptal')",
+                "priority = @v_priority, note = CASE WHEN @v_note <> '' THEN @v_note ELSE note END",
+                BindSetPriorityValues),
             new BulkAction("cancel", "wms.manager", "status NOT IN ('Sevk edildi','İptal')",
                 "status = 'İptal', progress_pct = 0, progress_label = 'Başlamadı'"),
         ]);
@@ -61,7 +65,7 @@ public static class OrderGrid
         // Inline single-cell update restricted to an explicit allowlist of editable fields
         g.MapPatch("/{id:long}", async (long id, CellPatch p, HttpContext http, CancellationToken ct) =>
         {
-            if (!BulkEndpoints.HasRole(http, "wms.operator")) return Results.Json(new { error = "Yetkiniz yok" }, statusCode: 403);
+            if (GridAuth.RequireRole(http, "wms.operator") is { } authErr) return authErr;
             await using var cmd = ds.CreateCommand();
             switch (p.Field)
             {
@@ -81,8 +85,9 @@ public static class OrderGrid
         });
 
         // Server-side customer lookup with Turkish case-insensitive matching
-        g.MapGet("/lookups/customers", async (string? q, int? take, CancellationToken ct) =>
+        g.MapGet("/lookups/customers", async (string? q, int? take, HttpContext http, CancellationToken ct) =>
         {
+            if (GridAuth.RequireRole(http, Definition.ReadRole) is { } authErr) return authErr;
             await using var cmd = ds.CreateCommand(
                 "SELECT id, name FROM customers WHERE @q = '' OR tr_lower(name) LIKE tr_lower(@pat) ORDER BY name COLLATE tr_icu LIMIT @take");
             var term = (q ?? "").Trim();
@@ -94,5 +99,19 @@ public static class OrderGrid
             while (await r.ReadAsync(ct)) list.Add(new { id = r.GetInt32(0), name = r.GetString(1) });
             return Results.Ok(list);
         });
+    }
+
+    public static void BindSetPriorityValues(JsonElement? values, List<NpgsqlParameter> prms)
+    {
+        if (values is not { ValueKind: JsonValueKind.Object } obj)
+            throw new GridValidationException("Form değerleri gerekli");
+        var priority = obj.TryGetProperty("priority", out var pEl) && pEl.ValueKind == JsonValueKind.String ? pEl.GetString() : null;
+        if (priority is not ("Yüksek" or "Normal" or "Düşük"))
+            throw new GridValidationException("Geçerli bir öncelik seçin (Yüksek, Normal, Düşük)");
+        var note = obj.TryGetProperty("note", out var nEl) && nEl.ValueKind == JsonValueKind.String ? (nEl.GetString() ?? "").Trim() : "";
+        if (note.Length > 500)
+            throw new GridValidationException("Not en fazla 500 karakter olabilir");
+        prms.Add(new NpgsqlParameter("v_priority", priority));
+        prms.Add(new NpgsqlParameter("v_note", note));
     }
 }

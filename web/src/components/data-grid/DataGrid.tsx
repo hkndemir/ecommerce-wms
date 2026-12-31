@@ -10,14 +10,14 @@ import {
 } from 'lucide-react';
 import type {
   ColumnConfig, FilterState, FilterValue, GridConfig, GridQueryState,
-  MenuButton, MenuContext, Row, Selection, SortState,
+  MenuButton, MenuContext, Row, Selection, SelectionPayload, SortState,
 } from './types';
 import { GridMenu } from './GridMenu';
 import { renderCell } from './cells';
 import { ColumnFilter } from './filters';
-import { apiUrl, hasActiveFilters, toRequest, useGridData } from './useGridData';
+import { apiUrl, authHeaders, friendlyError, generateIdempotencyKey, hasActiveFilters, toRequest, useGridData } from './useGridData';
 import { formatNumber } from './format';
-import { defaultLayout, mergeLayout, type Layout } from './layout';
+import { defaultLayout, mergeLayout, reorderColumns, type Layout } from './layout';
 
 const PAGE_SIZES = [10, 25, 50, 100];
 const ROW_H = 30;
@@ -30,21 +30,21 @@ const emptySel = (): Selection => ({ mode: 'ids', ids: new Set() });
 const rowId = (r: Row) => Number(r.id);
 
 /** Loads the user's persisted layout from the server before mounting the grid state. */
-export function DataGrid({ config, roles = [], user = 'demo-user' }: { config: GridConfig; roles?: string[]; user?: string }) {
+export function DataGrid({ config, roles = [], authToken }: { config: GridConfig; roles?: string[]; authToken?: string }) {
   const [initial, setInitial] = useState<Layout | null>(null);
   useEffect(() => {
     const ac = new AbortController();
-    fetch(apiUrl(`${config.baseUrl}/layout`), { headers: { 'X-User': user }, signal: ac.signal })
+    fetch(apiUrl(`${config.baseUrl}/layout`), { headers: authHeaders(authToken), signal: ac.signal })
       .then((r) => (r.ok ? r.json() : null))
       .then((saved) => { if (!ac.signal.aborted) setInitial(mergeLayout(saved, config)); })
       .catch(() => { if (!ac.signal.aborted) setInitial(defaultLayout(config)); });
     return () => ac.abort();
-  }, [config, user]);
+  }, [config, authToken]);
   if (!initial) return <div className="p-6 text-sm text-slate-500" role="status">Yükleniyor…</div>;
-  return <DataGridInner config={config} roles={roles} user={user} initial={initial} />;
+  return <DataGridInner config={config} roles={roles} authToken={authToken} initial={initial} />;
 }
 
-function DataGridInner({ config, roles, user, initial }: { config: GridConfig; roles: string[]; user: string; initial: Layout }) {
+function DataGridInner({ config, roles, authToken, initial }: { config: GridConfig; roles: string[]; authToken?: string; initial: Layout }) {
   const [state, setState] = useState<GridQueryState>({
     page: 1,
     pageSize: initial.pageSize,
@@ -62,15 +62,19 @@ function DataGridInner({ config, roles, user, initial }: { config: GridConfig; r
   const [uploadOpen, setUploadOpen] = useState(false);
   const [exp, setExp] = useState<{ bytes: number; ac: AbortController } | null>(null);
   const dragId = useRef<string | null>(null);
+  const tbodyRef = useRef<HTMLTableSectionElement>(null);
+  const [dragOverId, setDragOverId] = useState<string | null>(null);
 
   const [searchText, setSearchText] = useState('');
-  const { rows, setRows, loading, error, total, tabCounts, reload } = useGridData(config, state);
+  const { rows, setRows, loading, error, total, tabCounts, reload } = useGridData(config, state, authToken);
   const [selection, setSelection] = useState<Selection>(emptySel);
   const [toast, setToast] = useState<Toast>(null);
   const [busy, setBusy] = useState(false);
   const [pending, setPending] = useState<{ item: MenuButton; values?: unknown } | null>(null);
-  const [mismatch, setMismatch] = useState<{ item: MenuButton; actual: number; key: string; values?: unknown } | null>(null);
-  const lastIdx = useRef<number | null>(null);
+  const [mismatch, setMismatch] = useState<{ item: MenuButton; actual: number; key: string; sig: string; values?: unknown } | null>(null);
+  const lastAnchor = useRef<{ idx: number; id: number } | null>(null);
+  // Retains idempotency keys for unacknowledged bulk requests (network/5xx failures) so retries reuse the same key
+  const retryKeys = useRef<Map<string, string>>(new Map());
 
   const showToast = (text: string, tone: 'ok' | 'err') => {
     setToast({ text, tone });
@@ -79,7 +83,11 @@ function DataGridInner({ config, roles, user, initial }: { config: GridConfig; r
 
   // Clear selection when search, filters, or active tab changes; preserve across paging and sorting
   const selKey = JSON.stringify([state.search, state.filters, state.tab]);
-  useEffect(() => { setSelection(emptySel()); lastIdx.current = null; }, [selKey]);
+  useEffect(() => { setSelection(emptySel()); lastAnchor.current = null; retryKeys.current.clear(); }, [selKey]);
+  // Reset Shift-range anchor whenever the visible row order/page changes so stale indices never carry across pages
+  const viewKey = JSON.stringify([state.page, state.pageSize, state.sort]);
+  useEffect(() => { lastAnchor.current = null; }, [viewKey]);
+  useEffect(() => { retryKeys.current.clear(); }, [selection]);
 
   const isSel = (id: number) => (selection.mode === 'ids' ? selection.ids.has(id) : !selection.excluded.has(id));
   const selCount = selection.mode === 'ids' ? selection.ids.size : Math.max(0, (total ?? 0) - selection.excluded.size);
@@ -90,19 +98,37 @@ function DataGridInner({ config, roles, user, initial }: { config: GridConfig; r
   const clickRow = (idx: number, shift: boolean) => {
     const id = rowId(rows[idx]);
     const on = !isSel(id);
-    if (shift && lastIdx.current != null) {
-      const [a, b] = [Math.min(lastIdx.current, idx), Math.max(lastIdx.current, idx)];
+    const anchor = lastAnchor.current;
+    const validAnchor = anchor != null && rows[anchor.idx] != null && rowId(rows[anchor.idx]) === anchor.id;
+    if (shift && validAnchor) {
+      const [a, b] = [Math.min(anchor.idx, idx), Math.max(anchor.idx, idx)];
       setSelected(rows.slice(a, b + 1).map(rowId), on);
     } else setSelected([id], on);
-    lastIdx.current = idx;
+    lastAnchor.current = { idx, id };
   };
   const pageAllSelected = rows.length > 0 && rows.every((r) => isSel(rowId(r)));
   const pageSomeSelected = rows.some((r) => isSel(rowId(r)));
+
+  const selectedIds = useMemo(
+    () => (selection.mode === 'ids' ? [...selection.ids].sort((a, b) => a - b) : []),
+    [selection],
+  );
+  const excludedIds = useMemo(
+    () => (selection.mode === 'all' ? [...selection.excluded].sort((a, b) => a - b) : []),
+    [selection],
+  );
+  const selectionPayload = (): SelectionPayload => selection.mode === 'ids'
+    ? { mode: 'ids', ids: selectedIds }
+    : { mode: 'allMatching', query: toRequest(state, false), excludedIds, expectedCount: selCount };
 
   const menuCtx: MenuContext = {
     count: selCount,
     mode: selection.mode === 'ids' ? 'ids' : 'all',
     rows: rows.filter((r) => isSel(rowId(r))),
+    selectedIds,
+    excludedIds,
+    selection: selectionPayload(),
+    query: state,
   };
 
   // Optimistic inline cell update with automatic rollback and toast notification on server failure
@@ -113,35 +139,51 @@ function DataGridInner({ config, roles, user, initial }: { config: GridConfig; r
     try {
       const r = await fetch(apiUrl(`${config.baseUrl}/${row.id}`), {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json', 'X-Roles': roles.join(',') },
+        headers: { 'Content-Type': 'application/json', ...authHeaders(authToken) },
         body: JSON.stringify({ field, value }),
       });
       if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error ?? `Sunucu hatası (${r.status})`);
     } catch (e) {
       setRows((rs) => rs.map((r) => (r.id === row.id ? { ...r, [field]: old } : r)));
-      showToast(`Kaydedilemedi: ${(e as Error).message}`, 'err');
+      showToast(`Kaydedilemedi: ${friendlyError(e)}`, 'err');
     }
   };
 
-  const selectionPayload = () => selection.mode === 'ids'
-    ? { mode: 'ids', ids: [...selection.ids] }
-    : { mode: 'allMatching', query: toRequest(state, false), excludedIds: [...selection.excluded], expectedCount: selCount };
-
-  const execute = async (item: MenuButton, values?: unknown, key: string = crypto.randomUUID(), confirmCountChange = false) => {
+  const execute = async (item: MenuButton, values?: unknown, explicitKey?: string, confirmCountChange = false) => {
     setBusy(true);
+    let sig = '';
     try {
       if (item.run && !item.action) { await item.run({ ...menuCtx, values }); reload(); return; }
+      const sel = selectionPayload();
+      sig = JSON.stringify({ action: item.action, selection: sel, values: values ?? null });
+      let key = explicitKey ?? retryKeys.current.get(sig);
+      if (!key) {
+        key = generateIdempotencyKey();
+        retryKeys.current.set(sig, key);
+      }
       const r = await fetch(apiUrl(`${config.baseUrl}/bulk/${item.action}`), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Roles': roles.join(',') },
-        body: JSON.stringify({ selection: selectionPayload(), idempotencyKey: key, confirmCountChange }),
+        headers: { 'Content-Type': 'application/json', ...authHeaders(authToken) },
+        body: JSON.stringify({
+          selection: sel,
+          idempotencyKey: key,
+          confirmCountChange,
+          ...(values !== undefined ? { values } : {}),
+        }),
       });
       const d = await r.json().catch(() => ({}));
-      if (r.status === 409 && d.error === 'count-mismatch') { setMismatch({ item, actual: d.actual, key, values }); return; }
-      if (!r.ok) throw new Error(d.error ?? `Sunucu hatası (${r.status})`);
-      showToast(`${formatNumber(d.updated)} kayıt güncellendi${d.failed ? `, ${formatNumber(d.failed)} kayıt güncellenemedi` : ''}`, d.failed ? 'err' : 'ok');
-      reload();
-    } catch (e) { showToast((e as Error).message, 'err'); }
+      if (r.status === 409 && d.error === 'count-mismatch') { setMismatch({ item, actual: d.actual, key, sig, values }); return; }
+      if (r.ok) {
+        retryKeys.current.delete(sig);
+        showToast(`${formatNumber(d.updated)} kayıt güncellendi${d.failed ? `, ${formatNumber(d.failed)} kayıt güncellenemedi` : ''}`, d.failed ? 'err' : 'ok');
+        reload();
+        return;
+      }
+      // Definite 4xx rejection means the server did not execute the mutation, so discard the key;
+      // 5xx responses have uncertain outcome, so retain the key for safe retry.
+      if (r.status >= 400 && r.status < 500) retryKeys.current.delete(sig);
+      throw new Error(d.error ?? `Sunucu hatası (${r.status})`);
+    } catch (e) { showToast(friendlyError(e), 'err'); }
     finally { setBusy(false); }
   };
 
@@ -220,9 +262,7 @@ function DataGridInner({ config, roles, user, initial }: { config: GridConfig; r
   }, [pinned, colOrder, colSizing, colVis]);
   const leftOf = (id: string) => leftMap[id];
 
-  const moveCol = (id: string, beforeId: string) => setColOrder((o) => {
-    const n = o.filter((x) => x !== id); n.splice(n.indexOf(beforeId), 0, id); return n;
-  });
+  const moveCol = (fromId: string, toId: string) => setColOrder((o) => reorderColumns(o, fromId, toId));
   const shiftCol = (id: string, d: -1 | 1) => setColOrder((o) => {
     const i = o.indexOf(id), j = i + d; if (j < 0 || j >= o.length) return o;
     const n = [...o]; [n[i], n[j]] = [n[j], n[i]]; return n;
@@ -242,14 +282,14 @@ function DataGridInner({ config, roles, user, initial }: { config: GridConfig; r
   const saveLayout = async () => {
     const r = await fetch(apiUrl(`${config.baseUrl}/layout`), {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json', 'X-User': user },
+      headers: { 'Content-Type': 'application/json', ...authHeaders(authToken) },
       body: JSON.stringify(layoutNow()),
     });
     showToast(r.ok ? 'Düzen kaydedildi' : 'Düzen kaydedilemedi', r.ok ? 'ok' : 'err');
   };
 
   const resetLayout = async () => {
-    const r = await fetch(apiUrl(`${config.baseUrl}/layout`), { method: 'DELETE', headers: { 'X-User': user } });
+    const r = await fetch(apiUrl(`${config.baseUrl}/layout`), { method: 'DELETE', headers: authHeaders(authToken) });
     if (!r.ok) { showToast('Varsayılana dönülemedi', 'err'); return; }
     const d = defaultLayout(config);
     setColOrder(d.order); setColSizing(d.widths); setColVis(Object.fromEntries(d.hidden.map((id) => [id, false]))); setPinned(d.pinned);
@@ -267,7 +307,7 @@ function DataGridInner({ config, roles, user, initial }: { config: GridConfig; r
     try {
       const r = await fetch(apiUrl(`${config.baseUrl}/export`), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Roles': roles.join(','), 'X-User': user },
+        headers: { 'Content-Type': 'application/json', ...authHeaders(authToken) },
         signal: ac.signal,
         body: JSON.stringify({ scope, selection: scope === 'selected' ? selectionPayload() : undefined, query: toRequest(state), columns: cols }),
       });
@@ -285,54 +325,112 @@ function DataGridInner({ config, roles, user, initial }: { config: GridConfig; r
       showToast('CSV dışa aktarma tamamlandı', 'ok');
     } catch (e) {
       if ((e as Error).name === 'AbortError') showToast('Dışa aktarma iptal edildi', 'err');
-      else showToast(`Dışa aktarma başarısız: ${(e as Error).message}`, 'err');
+      else showToast(`Dışa aktarma başarısız: ${friendlyError(e)}`, 'err');
     } finally { setExp(null); }
   };
 
   const totalPages = total == null ? null : Math.max(1, Math.ceil(total / state.pageSize));
-  const from = total === 0 ? 0 : (state.page - 1) * state.pageSize + 1;
-  const to = (state.page - 1) * state.pageSize + rows.length;
+  const from = total === 0 || rows.length === 0 ? 0 : (state.page - 1) * state.pageSize + 1;
+  const to = total === 0 || rows.length === 0 ? 0 : (state.page - 1) * state.pageSize + rows.length;
   const goto = (p: number) => setState((s) => ({ ...s, page: Math.max(1, totalPages ? Math.min(totalPages, p) : p) }));
   const filtered = hasActiveFilters(state.filters) || !!state.search;
   const [pageInput, setPageInput] = useState('1');
   useEffect(() => setPageInput(String(state.page)), [state.page]);
+  // If total shrinks (e.g. after a bulk action), clamp current page back into [1, totalPages]
+  useEffect(() => {
+    if (totalPages != null && state.page > totalPages) {
+      setState((s) => (s.page > totalPages ? { ...s, page: totalPages } : s));
+    }
+  }, [totalPages, state.page]);
 
   const width = table.getTotalSize() + CHK_W;
   const itemLabel = config.itemLabel ?? 'kayıt';
 
+  // WAI-ARIA grid keyboard navigation (Arrow keys, Home/End, Space to select) with zero React re-renders
+  const handleGridKeyDown = (e: React.KeyboardEvent<HTMLTableSectionElement>) => {
+    const target = e.target as HTMLElement;
+    const tag = target.tagName;
+    if (tag === 'SELECT' || tag === 'TEXTAREA' || (tag === 'INPUT' && (target as HTMLInputElement).type !== 'checkbox')) return;
+    const cell = target.closest('td[data-r][data-c]') as HTMLTableCellElement | null;
+    if (!cell || !tbodyRef.current) return;
+
+    const r = Number(cell.dataset.r);
+    const c = Number(cell.dataset.c);
+    const maxR = rows.length - 1;
+    const maxC = vcols.length;
+    let nr = r;
+    let nc = c;
+
+    switch (e.key) {
+      case 'ArrowDown': nr = Math.min(maxR, r + 1); break;
+      case 'ArrowUp': nr = Math.max(0, r - 1); break;
+      case 'ArrowRight': nc = Math.min(maxC, c + 1); break;
+      case 'ArrowLeft': nc = Math.max(0, c - 1); break;
+      case 'Home': nc = 0; if (e.ctrlKey || e.metaKey) nr = 0; break;
+      case 'End': nc = maxC; if (e.ctrlKey || e.metaKey) nr = maxR; break;
+      case ' ':
+        if (target === cell) {
+          e.preventDefault();
+          clickRow(r, e.shiftKey);
+        }
+        return;
+      case 'Enter':
+        if (target === cell) {
+          const inner = cell.querySelector<HTMLElement>('button,a,input,select');
+          if (inner) { e.preventDefault(); inner.focus(); if (inner.tagName === 'BUTTON' || inner.tagName === 'A') inner.click(); }
+        }
+        return;
+      default:
+        return;
+    }
+
+    e.preventDefault();
+    const next = tbodyRef.current.querySelector<HTMLTableCellElement>(`td[data-r="${nr}"][data-c="${nc}"]`);
+    if (next) {
+      cell.tabIndex = -1;
+      next.tabIndex = 0;
+      next.focus();
+    }
+  };
+
   return (
-    <section className="flex min-h-0 flex-1 flex-col rounded-md border border-slate-300 bg-white text-[var(--grid-font-size)]" aria-label={config.title}>
+    <section
+      style={{ fontFamily: 'var(--grid-font-family)' }}
+      className="flex min-h-0 flex-1 flex-col rounded-[var(--grid-radius)] border border-[var(--grid-border)] bg-[var(--grid-surface)] text-[var(--grid-font-size)] text-[var(--grid-text)]"
+      aria-label={config.title}
+    >
       {config.menu && (
-        <div className="flex flex-wrap items-center gap-3 border-b border-slate-200 bg-[var(--grid-toolbar-bg)] px-3 py-2">
-          <span className="text-xs font-semibold text-slate-700" aria-live="polite" data-testid="sel-count">
+        <div className="flex flex-wrap items-center gap-3 border-b border-[var(--grid-border-subtle)] bg-[var(--grid-toolbar-bg)] px-[var(--grid-toolbar-px)] py-[var(--grid-toolbar-py)]">
+          <span className="text-xs font-semibold text-[var(--grid-text-secondary)]" aria-live="polite" data-testid="sel-count">
             {selCount > 0 ? `${formatNumber(selCount)} ${itemLabel} seçildi` : 'Seçim yok'}
           </span>
           <GridMenu items={config.menu} ctx={menuCtx} busy={busy} roles={roles} onRun={runItem} />
+          {busy && <span role="status" className="text-xs font-medium text-[var(--grid-text-muted)]">İşlem yürütülüyor…</span>}
         </div>
       )}
 
       {/* Banner offering cross-page selection once the entire current page is selected */}
       {selection.mode === 'ids' && pageAllSelected && total != null && total > rows.length && (
-        <div role="status" className="border-b border-amber-200 bg-amber-50 px-3 py-1.5 text-xs">
+        <div role="status" className="border-b border-[var(--grid-warn-border)] bg-[var(--grid-warn-bg)] px-[var(--grid-toolbar-px)] py-1.5 text-xs">
           Bu sayfadaki {formatNumber(rows.length)} kayıt seçildi. Filtreye uyan {formatNumber(total)} kaydın tümü seçilsin mi?{' '}
           <button className="font-semibold text-[var(--grid-link)] underline" onClick={() => setSelection({ mode: 'all', excluded: new Set() })}>Tümünü seç</button>
         </div>
       )}
       {selection.mode === 'all' && (
-        <div role="status" className="border-b border-amber-200 bg-amber-50 px-3 py-1.5 text-xs">
+        <div role="status" className="border-b border-[var(--grid-warn-border)] bg-[var(--grid-warn-bg)] px-[var(--grid-toolbar-px)] py-1.5 text-xs">
           Filtreye uyan {formatNumber(total ?? 0)} kaydın tümü seçili{selection.excluded.size > 0 && ` (${formatNumber(selection.excluded.size)} hariç)`}.{' '}
           <button className="font-semibold text-[var(--grid-link)] underline" onClick={() => setSelection(emptySel())}>Seçimi temizle</button>
         </div>
       )}
 
       {/* Global search and status tabs */}
-      <div className="flex flex-wrap items-center gap-3 border-b border-slate-200 bg-[var(--grid-toolbar-bg)] px-3 py-2">
+      <div className="flex flex-wrap items-center gap-3 border-b border-[var(--grid-border-subtle)] bg-[var(--grid-toolbar-bg)] px-[var(--grid-toolbar-px)] py-[var(--grid-toolbar-py)]">
         <div className="relative">
-          <Search className="pointer-events-none absolute left-2 top-1.5 h-3.5 w-3.5 text-slate-400" />
+          <Search className="pointer-events-none absolute left-2 top-1.5 h-3.5 w-3.5 text-[var(--grid-text-muted)]" />
           <input
             type="search" aria-label="Genel arama" placeholder={config.searchPlaceholder ?? 'Ara…'}
             value={searchText} onChange={(e) => setSearchText(e.target.value)}
-            className="h-7 w-64 rounded border border-slate-300 bg-white pl-7 pr-2 text-xs outline-none focus:border-[var(--grid-accent)]"
+            className="h-7 w-64 rounded-[var(--grid-control-radius)] border border-[var(--grid-border)] bg-[var(--grid-surface)] pl-7 pr-2 text-xs text-[var(--grid-text)] outline-none focus:border-[var(--grid-accent)]"
           />
         </div>
         {config.tabs && (
@@ -340,7 +438,7 @@ function DataGridInner({ config, roles, user, initial }: { config: GridConfig; r
             {config.tabs.map((t) => (
               <button key={t.key} role="tab" aria-selected={state.tab === t.key}
                 onClick={() => setState((s) => ({ ...s, tab: t.key, page: 1 }))}
-                className={`rounded-full border px-3 py-0.5 text-xs font-medium ${state.tab === t.key ? 'border-[var(--grid-accent)] bg-[var(--grid-accent)] text-white' : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100'}`}>
+                className={`rounded-full border px-3 py-0.5 text-xs font-medium ${state.tab === t.key ? 'border-[var(--grid-accent)] bg-[var(--grid-accent)] text-[var(--grid-accent-fg)]' : 'border-[var(--grid-border)] bg-[var(--grid-surface)] text-[var(--grid-text-secondary)] hover:bg-[var(--grid-control-hover)]'}`}>
                 {t.label}
                 {tabCounts[t.key] != null && <span className="ml-1 opacity-80">{formatNumber(tabCounts[t.key])}</span>}
               </button>
@@ -352,10 +450,10 @@ function DataGridInner({ config, roles, user, initial }: { config: GridConfig; r
       {/* Scrollable data table */}
       <div className="relative min-h-0 flex-1 overflow-auto" style={{ minHeight: ROW_H * 12 }}>
         {loading && <div className="sticky left-0 top-0 z-30 h-0.5 w-full animate-pulse bg-[var(--grid-accent)]" aria-hidden />}
-        <table role="grid" aria-rowcount={total ?? undefined} aria-busy={loading} className="border-collapse" style={{ width, tableLayout: 'fixed' }}>
-          <thead>
+        <table role="grid" aria-rowcount={total ?? undefined} aria-colcount={vcols.length + 1} aria-busy={loading} className="border-separate border-spacing-0" style={{ width, tableLayout: 'fixed' }}>
+          <thead className="sticky top-0 z-20 bg-[var(--grid-header-bg)]">
             <tr>
-              <th scope="col" style={{ width: CHK_W, left: 0 }} className="dg-pin sticky top-0 z-30 border-b border-r border-slate-200 bg-[var(--grid-header-bg)] px-2">
+              <th scope="col" style={{ width: CHK_W, left: 0 }} className="dg-pin sticky top-0 z-30 box-border h-[var(--grid-header-height)] border-b border-r border-[var(--grid-border-subtle)] bg-[var(--grid-header-bg)] px-[var(--grid-cell-px)]">
                 <input type="checkbox" aria-label="Bu sayfadaki tüm kayıtları seç" checked={pageAllSelected}
                   ref={(el) => { if (el) el.indeterminate = !pageAllSelected && pageSomeSelected; }}
                   onChange={(e) => setSelected(rows.map(rowId), e.target.checked)} />
@@ -367,13 +465,32 @@ function DataGridInner({ config, roles, user, initial }: { config: GridConfig; r
                 const idx = state.sort.findIndex((x) => x.id === sk);
                 const sortable = c.sortable !== false;
                 const left = leftOf(c.id);
+                const isDropTarget = dragOverId === c.id && dragId.current != null && dragId.current !== c.id;
+                const dropEdge = isDropTarget && colOrder.indexOf(dragId.current!) < colOrder.indexOf(c.id)
+                  ? 'border-r-2 border-r-[var(--grid-accent)]'
+                  : isDropTarget
+                    ? 'border-l-2 border-l-[var(--grid-accent)]'
+                    : '';
                 return (
-                  <th key={h.id} scope="col" draggable onDragStart={() => { dragId.current = c.id; }}
-                    onDragOver={(e) => e.preventDefault()}
-                    onDrop={() => { if (dragId.current && dragId.current !== c.id) moveCol(dragId.current, c.id); dragId.current = null; }}
+                  <th key={h.id} scope="col" draggable
+                    onDragStart={(e) => {
+                      dragId.current = c.id;
+                      e.dataTransfer?.setData('text/plain', c.id);
+                      if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move';
+                    }}
+                    onDragOver={(e) => { e.preventDefault(); if (dragId.current && dragId.current !== c.id) setDragOverId(c.id); }}
+                    onDragLeave={() => { if (dragOverId === c.id) setDragOverId(null); }}
+                    onDragEnd={() => { dragId.current = null; setDragOverId(null); }}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      const from = dragId.current ?? e.dataTransfer?.getData('text/plain');
+                      if (from && from !== c.id) moveCol(from, c.id);
+                      dragId.current = null;
+                      setDragOverId(null);
+                    }}
                     style={{ width: h.getSize(), left }}
                     aria-sort={sort ? (sort.dir === 'asc' ? 'ascending' : 'descending') : 'none'}
-                    className={`group/h sticky top-0 ${left != null ? 'z-30' : 'z-20'} border-b border-r border-slate-200 bg-[var(--grid-header-bg)] px-2 py-1 text-xs font-semibold text-slate-700 ${alignCls[c.align ?? 'left']}`}>
+                    className={`group/h sticky top-0 ${left != null ? 'z-30' : 'z-20'} box-border h-[var(--grid-header-height)] border-b border-r border-[var(--grid-border-subtle)] bg-[var(--grid-header-bg)] px-[var(--grid-cell-px)] py-1 text-xs font-semibold text-[var(--grid-text-secondary)] ${alignCls[c.align ?? 'left']} ${dropEdge}`}>
                     {sortable ? (
                       <button type="button" title="Sırala (Shift ile çoklu) · başlığı sürükleyerek taşı" onClick={(e) => toggleSort(sk, e.shiftKey)}
                         className="flex w-full items-center gap-1 truncate">
@@ -390,33 +507,34 @@ function DataGridInner({ config, roles, user, initial }: { config: GridConfig; r
               })}
             </tr>
             <tr>
-              <th className="dg-pin sticky top-[27px] z-30 border-b border-r border-slate-200 bg-[var(--grid-header-bg)]" style={{ left: 0 }} />
+              <th className="dg-pin sticky top-[var(--grid-header-height)] z-30 border-b border-r border-[var(--grid-border-subtle)] bg-[var(--grid-header-bg)]" style={{ left: 0 }} />
               {vcols.map((col) => {
                 const c = col.columnDef.meta as ColumnConfig;
                 const left = leftOf(c.id);
                 return (
-                  <th key={c.id} style={{ left }} className={`sticky top-[27px] ${left != null ? 'z-30' : 'z-20'} border-b border-r border-slate-200 px-1 py-1 font-normal ${state.filters[c.id] ? 'bg-[var(--grid-filter-active)]' : 'bg-[var(--grid-header-bg)]'}`}>
-                    {c.filterable !== false && <ColumnFilter col={c} value={state.filters[c.id]} onChange={(v) => setFilter(c.id, v)} />}
+                  <th key={c.id} style={{ left }} className={`sticky top-[var(--grid-header-height)] ${left != null ? 'z-30' : 'z-20'} border-b border-r border-[var(--grid-border-subtle)] px-1 py-1 font-normal ${state.filters[c.id] ? 'bg-[var(--grid-filter-active)]' : 'bg-[var(--grid-header-bg)]'}`}>
+                    {c.filterable !== false && <ColumnFilter col={c} value={state.filters[c.id]} onChange={(v) => setFilter(c.id, v)} authToken={authToken} />}
                   </th>
                 );
               })}
             </tr>
           </thead>
-          <tbody className={loading && rows.length ? 'opacity-60 transition-opacity' : ''}>
-            {table.getRowModel().rows.map((r, i) => (
-              <tr key={String(r.original.id ?? i)} style={{ height: ROW_H }} aria-selected={isSel(rowId(r.original))}
+          <tbody ref={tbodyRef} onKeyDown={handleGridKeyDown} className={loading && rows.length ? 'opacity-60 transition-opacity' : ''}>
+            {!error && table.getRowModel().rows.map((r, i) => (
+              <tr key={String(r.original.id ?? i)} style={{ height: 'var(--grid-row-height)' }} aria-rowindex={from + i} aria-selected={isSel(rowId(r.original))}
                 onClick={(e) => { if (!(e.target as HTMLElement).closest('button,a,input,select,[data-no-select]')) clickRow(i, e.shiftKey); }}
-                className={`dg-row group cursor-default border-b border-slate-100 ${isSel(rowId(r.original)) ? 'bg-[var(--grid-row-selected)] hover:bg-[var(--grid-row-selected-hover)]' : 'hover:bg-[var(--grid-row-hover)]'}`}>
-                <td className="dg-pin sticky z-10 border-r border-slate-100 px-2" style={{ width: CHK_W, left: 0 }}>
+                className={`dg-row group cursor-default border-b border-[var(--grid-row-border)] ${isSel(rowId(r.original)) ? 'bg-[var(--grid-row-selected)] hover:bg-[var(--grid-row-selected-hover)]' : 'hover:bg-[var(--grid-row-hover)]'}`}>
+                <td data-r={i} data-c={0} tabIndex={i === 0 ? 0 : -1}
+                  className="dg-pin sticky z-10 border-b border-r border-[var(--grid-row-border)] px-[var(--grid-cell-px)] focus:outline-2 focus:outline-offset-[-2px] focus:outline-[var(--grid-focus-ring)]" style={{ width: CHK_W, left: 0 }}>
                   <input type="checkbox" aria-label={`Satırı seç: ${String(r.original.orderNo ?? r.original.sku ?? r.original.id)}`} checked={isSel(rowId(r.original))}
                     onClick={(e) => { e.stopPropagation(); clickRow(i, (e as unknown as MouseEvent).shiftKey); }} onChange={() => {}} />
                 </td>
-                {r.getVisibleCells().map((cell) => {
+                {r.getVisibleCells().map((cell, ci) => {
                   const c = cell.column.columnDef.meta as ColumnConfig;
                   const emph = c.emphasis?.(r.original);
                   return (
-                    <td key={cell.id} style={{ width: cell.column.getSize(), left: leftOf(c.id) }}
-                      className={`${leftOf(c.id) !== undefined ? 'dg-pin sticky z-10' : ''} overflow-hidden px-2 text-xs ${alignCls[c.align ?? 'left']} ${emph === 'danger' ? 'font-semibold text-rose-700' : emph === 'warn' ? 'font-semibold text-amber-700' : ''}`}>
+                    <td key={cell.id} data-r={i} data-c={ci + 1} tabIndex={-1} style={{ width: cell.column.getSize(), left: leftOf(c.id) }}
+                      className={`${leftOf(c.id) !== undefined ? 'dg-pin sticky z-10' : ''} overflow-hidden border-b border-[var(--grid-row-border)] px-[var(--grid-cell-px)] text-xs focus:outline-2 focus:outline-offset-[-2px] focus:outline-[var(--grid-focus-ring)] ${alignCls[c.align ?? 'left']} ${emph === 'danger' ? 'font-semibold text-[var(--grid-danger-text)]' : emph === 'warn' ? 'font-semibold text-[var(--grid-warn-text)]' : ''}`}>
                       {flexRender(cell.column.columnDef.cell, cell.getContext())}
                     </td>
                   );
@@ -433,71 +551,71 @@ function DataGridInner({ config, roles, user, initial }: { config: GridConfig; r
         </table>
 
         {!loading && !error && rows.length === 0 && (
-          <div className="sticky left-0 flex flex-col items-center gap-2 py-16 text-sm text-slate-500" role="status">
-            {filtered ? <>Filtreye uyan kayıt yok.<button className="rounded border border-slate-300 px-3 py-1 text-xs hover:bg-slate-100" onClick={() => { setSearchText(''); setState((s) => ({ ...s, search: '', filters: {}, page: 1 })); }}>Filtreleri temizle</button></> : 'Kayıt yok.'}
+          <div className="sticky left-0 flex flex-col items-center gap-2 py-16 text-sm text-[var(--grid-text-muted)]" role="status">
+            {filtered ? <>Filtreye uyan kayıt yok.<button className="rounded-[var(--grid-control-radius)] border border-[var(--grid-border)] px-3 py-1 text-xs hover:bg-[var(--grid-control-hover)]" onClick={() => { setSearchText(''); setState((s) => ({ ...s, search: '', filters: {}, page: 1 })); }}>Filtreleri temizle</button></> : 'Kayıt yok.'}
           </div>
         )}
         {error && (
-          <div className="sticky left-0 flex flex-col items-center gap-2 py-16 text-sm text-rose-700" role="alert">
+          <div className="sticky left-0 flex flex-col items-center gap-2 py-16 text-sm text-[var(--grid-danger-text)]" role="alert">
             <AlertTriangle className="h-5 w-5" /> {error}
-            <button className="rounded border border-rose-300 px-3 py-1 text-xs hover:bg-rose-50" onClick={reload}>Tekrar dene</button>
+            <button className="rounded-[var(--grid-control-radius)] border border-[var(--grid-danger-border)] bg-[var(--grid-danger-bg)] px-3 py-1 text-xs hover:opacity-90" onClick={reload}>Tekrar dene</button>
           </div>
         )}
       </div>
 
       {/* Footer toolbar: actions, layout persistence, and pagination */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-[var(--grid-toolbar-bg)] px-3 py-1.5 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--grid-border-subtle)] bg-[var(--grid-toolbar-bg)] px-[var(--grid-toolbar-px)] py-1.5 text-xs">
         <div className="flex items-center gap-2">
-          <span aria-live="polite" className="tabular-nums text-slate-600">
+          <span aria-live="polite" className="tabular-nums text-[var(--grid-text-secondary)]">
             {total == null ? '…' : `${formatNumber(from)}–${formatNumber(to)} / ${formatNumber(total)} kayıt`}
           </span>
-          <button type="button" title="Yenile" aria-label="Yenile" onClick={reload} className="rounded border border-slate-300 bg-white p-1 hover:bg-slate-100">
+          <button type="button" title="Yenile" aria-label="Yenile" onClick={reload} className="rounded-[var(--grid-control-radius)] border border-[var(--grid-border)] bg-[var(--grid-surface)] p-1 hover:bg-[var(--grid-control-hover)]">
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
           </button>
           <button type="button" title="Filtreleri temizle" aria-label="Filtreleri temizle" disabled={!filtered}
             onClick={() => { setSearchText(''); setState((s) => ({ ...s, search: '', filters: {}, page: 1 })); }}
-            className="rounded border border-slate-300 bg-white p-1 hover:bg-slate-100 disabled:opacity-40">
+            className="rounded-[var(--grid-control-radius)] border border-[var(--grid-border)] bg-[var(--grid-surface)] p-1 hover:bg-[var(--grid-control-hover)] disabled:opacity-40">
             <FilterX className="h-3.5 w-3.5" />
           </button>
-          <span className="mx-1 h-4 w-px bg-slate-300" aria-hidden />
-          <button type="button" title="Dışa aktar (CSV)" aria-label="Dışa aktar" disabled={!!exp} onClick={() => setExportOpen(true)} className="rounded border border-slate-300 bg-white p-1 hover:bg-slate-100 disabled:opacity-40"><Download className="h-3.5 w-3.5" /></button>
-          <button type="button" title="Veri yükle" aria-label="Veri yükle" onClick={() => (config.onUpload ? config.onUpload() : setUploadOpen(true))} className="rounded border border-slate-300 bg-white p-1 hover:bg-slate-100"><Upload className="h-3.5 w-3.5" /></button>
+          <span className="mx-1 h-4 w-px bg-[var(--grid-border)]" aria-hidden />
+          <button type="button" title="Dışa aktar (CSV)" aria-label="Dışa aktar" disabled={!!exp} onClick={() => setExportOpen(true)} className="rounded-[var(--grid-control-radius)] border border-[var(--grid-border)] bg-[var(--grid-surface)] p-1 hover:bg-[var(--grid-control-hover)] disabled:opacity-40"><Download className="h-3.5 w-3.5" /></button>
+          <button type="button" title="Veri yükle" aria-label="Veri yükle" onClick={() => (config.onUpload ? config.onUpload() : setUploadOpen(true))} className="rounded-[var(--grid-control-radius)] border border-[var(--grid-border)] bg-[var(--grid-surface)] p-1 hover:bg-[var(--grid-control-hover)]"><Upload className="h-3.5 w-3.5" /></button>
           <div className="relative">
-            <button type="button" title="Kolonlar" aria-label="Kolonlar" aria-expanded={panelOpen} onClick={() => setPanelOpen((o) => !o)} className="rounded border border-slate-300 bg-white p-1 hover:bg-slate-100"><Columns3 className="h-3.5 w-3.5" /></button>
+            <button type="button" title="Kolonlar" aria-label="Kolonlar" aria-expanded={panelOpen} onClick={() => setPanelOpen((o) => !o)} className="rounded-[var(--grid-control-radius)] border border-[var(--grid-border)] bg-[var(--grid-surface)] p-1 hover:bg-[var(--grid-control-hover)]"><Columns3 className="h-3.5 w-3.5" /></button>
             {panelOpen && (
-              <div role="dialog" aria-label="Kolonlar" className="absolute bottom-8 left-0 z-40 max-h-96 w-72 overflow-auto rounded-md border border-slate-300 bg-white p-2 shadow-lg">
-                <div className="mb-1 flex items-center justify-between font-semibold text-slate-700">Kolonlar <button className="text-slate-500" onClick={() => setPanelOpen(false)} aria-label="Kapat">✕</button></div>
+              <div role="dialog" aria-label="Kolonlar" className="absolute bottom-8 left-0 z-40 max-h-96 w-72 overflow-auto rounded-[var(--grid-radius)] border border-[var(--grid-border)] bg-[var(--grid-surface)] p-2 shadow-lg">
+                <div className="mb-1 flex items-center justify-between font-semibold text-[var(--grid-text-secondary)]">Kolonlar <button className="text-[var(--grid-text-muted)]" onClick={() => setPanelOpen(false)} aria-label="Kapat">✕</button></div>
                 {colOrder.map((id) => {
                   const c = config.columns.find((x) => x.id === id); if (!c) return null;
                   const col = table.getColumn(id)!;
                   return (
-                    <div key={id} className="flex items-center gap-1 rounded px-1 py-0.5 hover:bg-slate-100">
+                    <div key={id} className="flex items-center gap-1 rounded px-1 py-0.5 hover:bg-[var(--grid-control-hover)]">
                       <label className="flex min-w-0 flex-1 items-center gap-1.5">
                         <input type="checkbox" checked={col.getIsVisible()} disabled={c.hideable === false} onChange={(e) => col.toggleVisibility(e.target.checked)} />
                         <span className="truncate">{c.header}</span>
                       </label>
                       <button type="button" aria-label={`${c.header} kolonunu sabitle`} aria-pressed={pinned.includes(id)} title="Sola sabitle" onClick={() => togglePin(id)}
-                        className={`rounded p-0.5 ${pinned.includes(id) ? 'bg-[var(--grid-accent)] text-white' : 'text-slate-500 hover:bg-slate-200'}`}><Pin className="h-3 w-3" /></button>
-                      <button type="button" aria-label={`${c.header} yukarı`} onClick={() => shiftCol(id, -1)} className="rounded p-0.5 text-slate-500 hover:bg-slate-200"><ChevronUp className="h-3 w-3" /></button>
-                      <button type="button" aria-label={`${c.header} aşağı`} onClick={() => shiftCol(id, 1)} className="rounded p-0.5 text-slate-500 hover:bg-slate-200"><ChevronDown className="h-3 w-3" /></button>
+                        className={`rounded p-0.5 ${pinned.includes(id) ? 'bg-[var(--grid-accent)] text-[var(--grid-accent-fg)]' : 'text-[var(--grid-text-muted)] hover:bg-[var(--grid-control-hover)]'}`}><Pin className="h-3 w-3" /></button>
+                      <button type="button" aria-label={`${c.header} yukarı`} onClick={() => shiftCol(id, -1)} className="rounded p-0.5 text-[var(--grid-text-muted)] hover:bg-[var(--grid-control-hover)]"><ChevronUp className="h-3 w-3" /></button>
+                      <button type="button" aria-label={`${c.header} aşağı`} onClick={() => shiftCol(id, 1)} className="rounded p-0.5 text-[var(--grid-text-muted)] hover:bg-[var(--grid-control-hover)]"><ChevronDown className="h-3 w-3" /></button>
                     </div>
                   );
                 })}
               </div>
             )}
           </div>
-          <button type="button" title="Düzeni kaydet" aria-label="Düzeni kaydet" onClick={saveLayout} className="rounded border border-slate-300 bg-white p-1 hover:bg-slate-100"><Save className="h-3.5 w-3.5" /></button>
-          <button type="button" title="Varsayılana dön" aria-label="Varsayılana dön" onClick={resetLayout} className="rounded border border-slate-300 bg-white p-1 hover:bg-slate-100"><RotateCcw className="h-3.5 w-3.5" /></button>
+          <button type="button" title="Düzeni kaydet" aria-label="Düzeni kaydet" onClick={saveLayout} className="rounded-[var(--grid-control-radius)] border border-[var(--grid-border)] bg-[var(--grid-surface)] p-1 hover:bg-[var(--grid-control-hover)]"><Save className="h-3.5 w-3.5" /></button>
+          <button type="button" title="Varsayılana dön" aria-label="Varsayılana dön" onClick={resetLayout} className="rounded-[var(--grid-control-radius)] border border-[var(--grid-border)] bg-[var(--grid-surface)] p-1 hover:bg-[var(--grid-control-hover)]"><RotateCcw className="h-3.5 w-3.5" /></button>
           {exp && (
-            <span role="status" className="ml-2 flex items-center gap-2 text-slate-700">
+            <span role="status" className="ml-2 flex items-center gap-2 text-[var(--grid-text-secondary)]">
               CSV hazırlanıyor… {(exp.bytes / 1024 / 1024).toFixed(1)} MB
-              <button className="rounded border border-rose-300 px-2 py-0.5 text-rose-700 hover:bg-rose-50" onClick={() => exp.ac.abort()}>İptal</button>
+              <button className="rounded-[var(--grid-control-radius)] border border-[var(--grid-danger-border)] bg-[var(--grid-danger-bg)] px-2 py-0.5 text-[var(--grid-danger-text)] hover:opacity-90" onClick={() => exp.ac.abort()}>İptal</button>
             </span>
           )}
         </div>
         <div className="flex items-center gap-2">
-          <label className="flex items-center gap-1 text-slate-600">Sayfa başına
-            <select className="h-6 rounded border border-slate-300 bg-white" value={state.pageSize}
+          <label className="flex items-center gap-1 text-[var(--grid-text-secondary)]">Sayfa başına
+            <select className="h-6 rounded-[var(--grid-control-radius)] border border-[var(--grid-border)] bg-[var(--grid-surface)]" value={state.pageSize}
               onChange={(e) => setState((s) => ({ ...s, pageSize: Number(e.target.value), page: 1 }))}>
               {PAGE_SIZES.map((n) => <option key={n} value={n}>{n}</option>)}
             </select>
@@ -505,11 +623,11 @@ function DataGridInner({ config, roles, user, initial }: { config: GridConfig; r
           <nav aria-label="Sayfalama" className="flex items-center gap-1">
             <PgBtn label="İlk sayfa" disabled={state.page <= 1} onClick={() => goto(1)}><ChevronsLeft className="h-3.5 w-3.5" /></PgBtn>
             <PgBtn label="Önceki sayfa" disabled={state.page <= 1} onClick={() => goto(state.page - 1)}><ChevronLeft className="h-3.5 w-3.5" /></PgBtn>
-            <input aria-label="Sayfa numarası" className="h-6 w-12 rounded border border-slate-300 bg-white text-center tabular-nums"
+            <input aria-label="Sayfa numarası" className="h-6 w-12 rounded-[var(--grid-control-radius)] border border-[var(--grid-border)] bg-[var(--grid-surface)] text-center tabular-nums"
               value={pageInput} onChange={(e) => setPageInput(e.target.value.replace(/\D/g, ''))}
               onKeyDown={(e) => { if (e.key === 'Enter' && pageInput) goto(Number(pageInput)); }}
               onBlur={() => setPageInput(String(state.page))} />
-            <span className="tabular-nums text-slate-600">/ {totalPages == null ? '…' : formatNumber(totalPages)}</span>
+            <span className="tabular-nums text-[var(--grid-text-secondary)]">/ {totalPages == null ? '…' : formatNumber(totalPages)}</span>
             <PgBtn label="Sonraki sayfa" disabled={totalPages != null ? state.page >= totalPages : rows.length < state.pageSize} onClick={() => goto(state.page + 1)}><ChevronRight className="h-3.5 w-3.5" /></PgBtn>
             <PgBtn label="Son sayfa" disabled={totalPages == null || state.page >= totalPages} onClick={() => totalPages && goto(totalPages)}><ChevronsRight className="h-3.5 w-3.5" /></PgBtn>
           </nav>
@@ -517,7 +635,7 @@ function DataGridInner({ config, roles, user, initial }: { config: GridConfig; r
       </div>
 
       {toast && (
-        <div role="status" aria-live="polite" className={`fixed bottom-6 right-6 z-50 max-w-sm rounded-md border px-4 py-2 text-sm shadow-lg ${toast.tone === 'ok' ? 'border-emerald-300 bg-emerald-50 text-emerald-800' : 'border-rose-300 bg-rose-50 text-rose-800'}`}>
+        <div role="status" aria-live="polite" className={`fixed bottom-6 right-6 z-50 max-w-sm rounded-[var(--grid-radius)] border px-4 py-2 text-sm shadow-lg ${toast.tone === 'ok' ? 'border-[var(--grid-success-border)] bg-[var(--grid-success-bg)] text-[var(--grid-success-text)]' : 'border-[var(--grid-danger-border)] bg-[var(--grid-danger-bg)] text-[var(--grid-danger-text)]'}`}>
           {toast.text}
         </div>
       )}
@@ -550,6 +668,7 @@ function DataGridInner({ config, roles, user, initial }: { config: GridConfig; r
       {pending && (
         <Modal title={pending.item.confirm?.title ?? pending.item.label} onClose={() => setPending(null)}>
           {pending.item.form ? pending.item.form({
+            ctx: menuCtx,
             submit: (values) => { const it = pending.item; setPending(null); void execute(it, values); },
             cancel: () => setPending(null),
           }) : (
@@ -565,10 +684,10 @@ function DataGridInner({ config, roles, user, initial }: { config: GridConfig; r
       )}
 
       {mismatch && (
-        <Modal title="Kayıt sayısı değişti" onClose={() => { setMismatch(null); setBusy(false); }}>
+        <Modal title="Kayıt sayısı değişti" onClose={() => { retryKeys.current.delete(mismatch.sig); setMismatch(null); setBusy(false); }}>
           <p className="text-sm text-slate-700">Seçtiğinizde {formatNumber(selCount)} olan kayıt sayısı şimdi {formatNumber(mismatch.actual)}. Yine de devam edilsin mi?</p>
           <div className="mt-4 flex justify-end gap-2">
-            <button className="rounded border border-slate-300 px-3 py-1 text-xs hover:bg-slate-100" onClick={() => { setMismatch(null); reload(); }}>Vazgeç</button>
+            <button className="rounded border border-slate-300 px-3 py-1 text-xs hover:bg-slate-100" onClick={() => { retryKeys.current.delete(mismatch.sig); setMismatch(null); reload(); }}>Vazgeç</button>
             <button autoFocus className="rounded bg-[var(--grid-accent)] px-3 py-1 text-xs font-semibold text-white"
               onClick={() => { const m = mismatch; setMismatch(null); void execute(m.item, m.values, m.key, true); }}>Devam et</button>
           </div>
@@ -597,6 +716,6 @@ function Modal({ title, onClose, children }: { title: string; onClose: () => voi
 function PgBtn({ label, disabled, onClick, children }: { label: string; disabled?: boolean; onClick: () => void; children: React.ReactNode }) {
   return (
     <button type="button" title={label} aria-label={label} disabled={disabled} onClick={onClick}
-      className="rounded border border-slate-300 bg-white p-1 hover:bg-slate-100 disabled:opacity-40">{children}</button>
+      className="rounded-[var(--grid-control-radius)] border border-[var(--grid-border)] bg-[var(--grid-surface)] p-1 hover:bg-[var(--grid-control-hover)] disabled:opacity-40">{children}</button>
   );
 }

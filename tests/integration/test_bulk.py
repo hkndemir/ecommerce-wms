@@ -10,14 +10,37 @@ import urllib.error
 import urllib.request
 import uuid
 
-BASE = (sys.argv.pop(1) if len(sys.argv) > 1 and sys.argv[1].startswith("http") else "http://localhost:5050") + "/api/grids/orders"
-ROLES = "wms.operator,wms.manager"
+ROOT = sys.argv.pop(1) if len(sys.argv) > 1 and sys.argv[1].startswith("http") else "http://localhost:5050"
+BASE = ROOT + "/api/grids/orders"
 
 
-def call(path, body=None, roles=ROLES, method="POST"):
+def login(username, password):
     req = urllib.request.Request(
-        BASE + path, method=method, data=json.dumps(body).encode() if body is not None else None,
-        headers={"Content-Type": "application/json", "X-Roles": roles},
+        ROOT + "/api/auth/login",
+        method="POST",
+        data=json.dumps({"username": username, "password": password}).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req) as r:
+        return json.loads(r.read())["token"]
+
+
+TOKENS = {
+    "manager": login("manager", "manager123"),
+    "operator": login("operator", "operator123"),
+    "viewer": login("viewer", "viewer123"),
+    "guest": login("guest", "guest123"),
+}
+
+
+def call(path, body=None, account="manager", method="POST", extra_headers=None):
+    h = {"Content-Type": "application/json"}
+    if account:
+        h["Authorization"] = f"Bearer {TOKENS[account]}"
+    if extra_headers:
+        h.update(extra_headers)
+    req = urllib.request.Request(
+        BASE + path, method=method, data=json.dumps(body).encode() if body is not None else None, headers=h,
     )
     try:
         with urllib.request.urlopen(req) as r:
@@ -89,16 +112,46 @@ class BulkTests(unittest.TestCase):
         self.assertEqual(res["actual"], n)
 
     def test_permission_checked_on_server(self):
-        st, _ = call("/bulk/cancel", {"selection": {"mode": "ids", "ids": [1]}, "idempotencyKey": "x"}, roles="wms.operator")
+        # Unauthenticated request must return 401 even if client spoofs X-Roles
+        st, _ = call("/bulk/cancel", {"selection": {"mode": "ids", "ids": [1]}, "idempotencyKey": "x"},
+                     account=None, extra_headers={"X-Roles": "wms.manager,wms.operator"})
+        self.assertEqual(st, 401)
+        # Operator cannot cancel even with spoofed X-Roles header
+        st, _ = call("/bulk/cancel", {"selection": {"mode": "ids", "ids": [1]}, "idempotencyKey": "x"},
+                     account="operator", extra_headers={"X-Roles": "wms.manager"})
         self.assertEqual(st, 403)
-        st, _ = call("/bulk/reserve", {"selection": {"mode": "ids", "ids": [1]}, "idempotencyKey": "x"}, roles="")
+        # Viewer cannot reserve
+        st, _ = call("/bulk/reserve", {"selection": {"mode": "ids", "ids": [1]}, "idempotencyKey": "x"}, account="viewer")
         self.assertEqual(st, 403)
+        # Guest (no wms.viewer) cannot list, export, or access layout
+        self.assertEqual(call("/query", {"page": 1, "pageSize": 10}, account="guest")[0], 403)
+        self.assertEqual(call("/layout", method="GET", account="guest")[0], 403)
+        self.assertEqual(call("/export", {"scope": "filtered", "query": {}, "columns": [{"field": "orderNo", "header": "No"}]}, account="guest")[0], 403)
 
     def test_cell_patch_whitelist(self):
         rid = ids({"filters": []}, 1)[0]
         self.assertEqual(call(f"/{rid}", {"field": "priority", "value": "Normal"}, method="PATCH")[0], 200)
         self.assertEqual(call(f"/{rid}", {"field": "status", "value": "İptal"}, method="PATCH")[0], 400)
         self.assertEqual(call(f"/{rid}", {"field": "priority", "value": "x'; drop"}, method="PATCH")[0], 400)
+
+    def test_form_bulk_action_applies_values_and_rejects_invalid(self):
+        q = {"filters": [{"field": "channel", "op": "in", "values": ["Trendyol"]},
+                         {"field": "status", "op": "in", "values": ["Bekliyor"]}]}
+        sel = ids(q, 2)
+        st, res = call("/bulk/set-priority", {
+            "selection": {"mode": "ids", "ids": sel},
+            "idempotencyKey": str(uuid.uuid4()),
+            "values": {"priority": "Yüksek", "note": "Toplu form testi"},
+        })
+        self.assertEqual(st, 200, res)
+        self.assertEqual((res["selected"], res["updated"], res["failed"]), (2, 2, 0))
+        # Invalid form payload must be rejected with 400
+        st_bad, _ = call("/bulk/set-priority", {
+            "selection": {"mode": "ids", "ids": sel},
+            "idempotencyKey": str(uuid.uuid4()),
+            "values": {"priority": "Geçersiz"},
+        })
+        self.assertEqual(st_bad, 400)
 
 
 if __name__ == "__main__":

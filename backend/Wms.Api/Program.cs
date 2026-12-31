@@ -13,6 +13,11 @@ var connStr = builder.Configuration.GetConnectionString("DefaultConnection")
 var gridDs = NpgsqlDataSource.Create(connStr);
 builder.Services.AddSingleton(gridDs);
 
+var signingKey = builder.Configuration["Auth:SigningKey"]
+    ?? "wms-dev-signing-key-change-in-production-32bytes-minimum-2026!";
+var tokenService = new GridTokenService(signingKey);
+builder.Services.AddSingleton(tokenService);
+
 // CORS for the React frontend
 builder.Services.AddCors(options =>
 {
@@ -25,6 +30,7 @@ builder.Services.AddCors(options =>
 var app = builder.Build();
 
 app.UseCors();
+app.UseGridAuth(tokenService);
 
 if (app.Environment.IsDevelopment())
 {
@@ -42,6 +48,7 @@ app.MapGet("/health", () => Results.Ok(new
     runtime = Environment.Version.ToString()
 })).WithTags("Health");
 
+app.MapGridAuth(tokenService);
 app.MapOrderGrid(gridDs);
 app.MapProductGrid(gridDs);
 

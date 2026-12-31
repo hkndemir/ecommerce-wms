@@ -4,18 +4,33 @@ Usage:  python3 tests/integration/test_acceptance.py [http://localhost:5050]
 import json
 import sys
 import unittest
+import urllib.error
 import urllib.request
 
 ROOT = sys.argv.pop(1) if len(sys.argv) > 1 and sys.argv[1].startswith("http") else "http://localhost:5050"
 
 
-def post(path, body):
+def login(username, password):
     req = urllib.request.Request(
-        ROOT + path,
+        ROOT + "/api/auth/login",
         method="POST",
-        data=json.dumps(body).encode(),
-        headers={"Content-Type": "application/json", "X-Roles": "wms.operator,wms.manager"},
+        data=json.dumps({"username": username, "password": password}).encode(),
+        headers={"Content-Type": "application/json"},
     )
+    with urllib.request.urlopen(req) as r:
+        return json.loads(r.read())["token"]
+
+
+TOKEN = login("manager", "manager123")
+
+
+def post(path, body, token=TOKEN, extra_headers=None):
+    h = {"Content-Type": "application/json"}
+    if token:
+        h["Authorization"] = f"Bearer {token}"
+    if extra_headers:
+        h.update(extra_headers)
+    req = urllib.request.Request(ROOT + path, method="POST", data=json.dumps(body).encode(), headers=h)
     with urllib.request.urlopen(req) as r:
         return json.loads(r.read())
 
@@ -63,6 +78,27 @@ class AcceptanceTests(unittest.TestCase):
         })
         self.assertGreater(len(q["rows"]), 0)
         self.assertTrue(all(r["category"] == "Elektronik" for r in q["rows"]))
+
+    def test_decimal_comma_number_filter_matches_dot_decimal(self):
+        c_comma = post("/api/grids/catalog-products/count", {
+            "filters": [{"field": "unitPrice", "op": "lte", "value": "100,50"}],
+        })["total"]
+        c_dot = post("/api/grids/catalog-products/count", {
+            "filters": [{"field": "unitPrice", "op": "lte", "value": "100.50"}],
+        })["total"]
+        self.assertEqual(c_comma, c_dot)
+        self.assertGreater(c_comma, 0)
+        self.assertLess(c_comma, 100_000, "100,50 must be parsed as 100.50, not 10050")
+
+    def test_list_column_sorting_uses_turkish_collation(self):
+        # In Turkish alphabetical order, "İptal" must come BEFORE "Yüklendi"
+        rows = post("/api/grids/orders/query", {
+            "page": 1, "pageSize": 50,
+            "filters": [{"field": "status", "op": "in", "values": ["İptal", "Yüklendi"]}],
+            "sort": [{"field": "status", "dir": "asc"}],
+        })["rows"]
+        self.assertGreater(len(rows), 0)
+        self.assertEqual(rows[0]["status"], "İptal", "Expected 'İptal' before 'Yüklendi' under tr_icu collation")
 
 
 if __name__ == "__main__":

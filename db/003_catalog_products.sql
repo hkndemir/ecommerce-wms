@@ -50,9 +50,11 @@ FROM (
 
 COMMIT;
 
-CREATE INDEX IF NOT EXISTS ix_catprod_updated   ON catalog_products (updated_at DESC, id DESC);
+DROP INDEX IF EXISTS ix_catprod_updated;
+CREATE INDEX ix_catprod_updated   ON catalog_products (updated_at DESC NULLS LAST, id DESC);
 CREATE INDEX IF NOT EXISTS ix_catprod_category  ON catalog_products (category);
-CREATE INDEX IF NOT EXISTS ix_catprod_status    ON catalog_products (stock_status, updated_at DESC, id DESC);
+DROP INDEX IF EXISTS ix_catprod_status;
+CREATE INDEX ix_catprod_status    ON catalog_products (stock_status, updated_at DESC NULLS LAST, id DESC);
 CREATE INDEX IF NOT EXISTS ix_catprod_sku_trgm  ON catalog_products USING gin (tr_lower(sku) gin_trgm_ops);
 CREATE INDEX IF NOT EXISTS ix_catprod_name_trgm ON catalog_products USING gin (tr_lower(name) gin_trgm_ops);
 CREATE INDEX IF NOT EXISTS ix_catprod_bar_trgm  ON catalog_products USING gin (tr_lower(barcode) gin_trgm_ops);
