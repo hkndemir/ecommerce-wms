@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   flexRender, getCoreRowModel, useReactTable,
   type ColumnDef, type ColumnOrderState, type ColumnSizingState, type VisibilityState,
@@ -22,10 +22,12 @@ import { defaultLayout, mergeLayout, reorderColumns, type Layout } from './layou
 const PAGE_SIZES = [10, 25, 50, 100];
 const ROW_H = 30;
 const CHK_W = 36;
+const EXP_W = 32;
 
 const alignCls = { left: 'text-left', right: 'text-right', center: 'text-center' } as const;
 
 type Toast = { text: string; tone: 'ok' | 'err' } | null;
+type DetailEntry = { status: 'loading' | 'ok' | 'err'; data?: unknown; error?: string };
 const emptySel = (): Selection => ({ mode: 'ids', ids: new Set() });
 const rowId = (r: Row) => Number(r.id);
 
@@ -63,11 +65,96 @@ function DataGridInner({ config, roles, authToken, initial }: { config: GridConf
   const [exp, setExp] = useState<{ bytes: number; ac: AbortController } | null>(null);
   const dragId = useRef<string | null>(null);
   const tbodyRef = useRef<HTMLTableSectionElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const [viewportW, setViewportW] = useState(0);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
 
   const [searchText, setSearchText] = useState('');
-  const { rows, setRows, loading, error, total, tabCounts, reload } = useGridData(config, state, authToken);
+  const { rows, setRows, loading, error, total, tabCounts, reload: rawReload } = useGridData(config, state, authToken);
   const [selection, setSelection] = useState<Selection>(emptySel);
+  const [expanded, setExpanded] = useState<Record<number, DetailEntry>>({});
+  const detailAcs = useRef<Map<number, AbortController>>(new Map());
+  const hasDetail = !!config.detail;
+  const fixedLeadW = CHK_W + (hasDetail ? EXP_W : 0);
+
+  const collapseAllDetails = useCallback(() => {
+    detailAcs.current.forEach((ac) => ac.abort());
+    detailAcs.current.clear();
+    setExpanded({});
+  }, []);
+
+  const reload = useCallback(() => {
+    collapseAllDetails();
+    rawReload();
+  }, [collapseAllDetails, rawReload]);
+
+  useEffect(() => () => {
+    detailAcs.current.forEach((ac) => ac.abort());
+    detailAcs.current.clear();
+  }, []);
+
+  // Track visible scroll-viewport width so expanded detail panels stay sticky and viewport-wide on horizontal scroll
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const sync = () => setViewportW(el.clientWidth);
+    sync();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(sync);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const loadDetail = useCallback((row: Row) => {
+    const detailCfg = config.detail;
+    if (!detailCfg) return;
+    const id = rowId(row);
+    detailAcs.current.get(id)?.abort();
+    const ac = new AbortController();
+    detailAcs.current.set(id, ac);
+    setExpanded((cur) => ({ ...cur, [id]: { status: 'loading' } }));
+
+    const promise = detailCfg.load
+      ? detailCfg.load(row, { signal: ac.signal, authToken })
+      : (async () => {
+          const url = detailCfg.url?.(row);
+          if (!url) throw new Error('Detay adresi tanımlı değil');
+          const r = await fetch(apiUrl(url), { headers: authHeaders(authToken), signal: ac.signal });
+          if (!r.ok) {
+            let msg = `Sunucu hatası (${r.status})`;
+            try { msg = (await r.json()).error ?? msg; } catch { /* ignore */ }
+            throw new Error(msg);
+          }
+          return r.json();
+        })();
+
+    promise
+      .then((data) => {
+        if (ac.signal.aborted) return;
+        detailAcs.current.delete(id);
+        setExpanded((cur) => (cur[id] ? { ...cur, [id]: { status: 'ok', data } } : cur));
+      })
+      .catch((e) => {
+        if (ac.signal.aborted) return;
+        detailAcs.current.delete(id);
+        setExpanded((cur) => (cur[id] ? { ...cur, [id]: { status: 'err', error: friendlyError(e) } } : cur));
+      });
+  }, [config.detail, authToken]);
+
+  const toggleExpand = useCallback((row: Row) => {
+    const id = rowId(row);
+    if (expanded[id]) {
+      detailAcs.current.get(id)?.abort();
+      detailAcs.current.delete(id);
+      setExpanded((cur) => {
+        const next = { ...cur };
+        delete next[id];
+        return next;
+      });
+    } else {
+      loadDetail(row);
+    }
+  }, [expanded, loadDetail]);
   const [toast, setToast] = useState<Toast>(null);
   const [busy, setBusy] = useState(false);
   const [pending, setPending] = useState<{ item: MenuButton; values?: unknown } | null>(null);
@@ -87,6 +174,8 @@ function DataGridInner({ config, roles, authToken, initial }: { config: GridConf
   // Reset Shift-range anchor whenever the visible row order/page changes so stale indices never carry across pages
   const viewKey = JSON.stringify([state.page, state.pageSize, state.sort]);
   useEffect(() => { lastAnchor.current = null; }, [viewKey]);
+  // Collapse all expanded detail rows and abort in-flight detail requests when query criteria or page change
+  useEffect(() => { collapseAllDetails(); }, [selKey, viewKey, collapseAllDetails]);
   useEffect(() => { retryKeys.current.clear(); }, [selection]);
 
   const isSel = (id: number) => (selection.mode === 'ids' ? selection.ids.has(id) : !selection.excluded.has(id));
@@ -179,9 +268,8 @@ function DataGridInner({ config, roles, authToken, initial }: { config: GridConf
         reload();
         return;
       }
-      // Definite 4xx rejection means the server did not execute the mutation, so discard the key;
-      // 5xx responses have uncertain outcome, so retain the key for safe retry.
-      if (r.status >= 400 && r.status < 500) retryKeys.current.delete(sig);
+      // Retain the idempotency key on all non-2xx errors (including 401/4xx after an uncertain attempt)
+      // so subsequent retries never double-execute; keys are only released on 200 OK, 409 cancel, or selection change.
       throw new Error(d.error ?? `Sunucu hatası (${r.status})`);
     } catch (e) { showToast(friendlyError(e), 'err'); }
     finally { setBusy(false); }
@@ -218,6 +306,11 @@ function DataGridInner({ config, roles, authToken, initial }: { config: GridConf
       return { ...s, sort, page: 1 };
     });
 
+  const canEditCell = (c: ColumnConfig) => {
+    const perm = c.editPermission ?? config.editPermission;
+    return !perm || roles.includes(perm);
+  };
+
   const columns = useMemo<ColumnDef<Row>[]>(
     () => config.columns.map((c) => ({
       id: c.id,
@@ -226,10 +319,10 @@ function DataGridInner({ config, roles, authToken, initial }: { config: GridConf
       size: c.width ?? 120,
       minSize: c.minWidth ?? 60,
       meta: c,
-      cell: (ctx) => renderCell(c, ctx.row.original, { save: saveCell }),
+      cell: (ctx) => renderCell(c, ctx.row.original, { save: saveCell, canEdit: canEditCell }),
     })),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [config.columns, roles.join(',')],
+    [config.columns, config.editPermission, roles.join(',')],
   );
 
   const table = useReactTable({
@@ -255,11 +348,11 @@ function DataGridInner({ config, roles, authToken, initial }: { config: GridConf
     const m: Record<string, number> = {};
     for (const id of pinned) {
       const col = table.getColumn(id);
-      if (col) m[id] = CHK_W + col.getStart('left');
+      if (col) m[id] = fixedLeadW + col.getStart('left');
     }
     return m;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pinned, colOrder, colSizing, colVis]);
+  }, [pinned, colOrder, colSizing, colVis, fixedLeadW]);
   const leftOf = (id: string) => leftMap[id];
 
   const moveCol = (fromId: string, toId: string) => setColOrder((o) => reorderColumns(o, fromId, toId));
@@ -343,10 +436,11 @@ function DataGridInner({ config, roles, authToken, initial }: { config: GridConf
     }
   }, [totalPages, state.page]);
 
-  const width = table.getTotalSize() + CHK_W;
+  const width = table.getTotalSize() + fixedLeadW;
   const itemLabel = config.itemLabel ?? 'kayıt';
+  const totalColCount = vcols.length + (hasDetail ? 2 : 1);
 
-  // WAI-ARIA grid keyboard navigation (Arrow keys, Home/End, Space to select) with zero React re-renders
+  // WAI-ARIA grid keyboard navigation (Arrow keys, Home/End, Space to select/expand) with zero React re-renders
   const handleGridKeyDown = (e: React.KeyboardEvent<HTMLTableSectionElement>) => {
     const target = e.target as HTMLElement;
     const tag = target.tagName;
@@ -357,7 +451,7 @@ function DataGridInner({ config, roles, authToken, initial }: { config: GridConf
     const r = Number(cell.dataset.r);
     const c = Number(cell.dataset.c);
     const maxR = rows.length - 1;
-    const maxC = vcols.length;
+    const maxC = totalColCount - 1;
     let nr = r;
     let nc = c;
 
@@ -371,7 +465,8 @@ function DataGridInner({ config, roles, authToken, initial }: { config: GridConf
       case ' ':
         if (target === cell) {
           e.preventDefault();
-          clickRow(r, e.shiftKey);
+          if (cell.dataset.expand === 'true') toggleExpand(rows[r]);
+          else clickRow(r, e.shiftKey);
         }
         return;
       case 'Enter':
@@ -448,9 +543,9 @@ function DataGridInner({ config, roles, authToken, initial }: { config: GridConf
       </div>
 
       {/* Scrollable data table */}
-      <div className="relative min-h-0 flex-1 overflow-auto" style={{ minHeight: ROW_H * 12 }}>
+      <div ref={scrollRef} className="relative min-h-0 flex-1 overflow-auto" style={{ minHeight: ROW_H * 12 }}>
         {loading && <div className="sticky left-0 top-0 z-30 h-0.5 w-full animate-pulse bg-(--grid-accent)" aria-hidden />}
-        <table role="grid" aria-rowcount={total ?? undefined} aria-colcount={vcols.length + 1} aria-busy={loading} className="border-separate border-spacing-0" style={{ width, tableLayout: 'fixed' }}>
+        <table role="grid" aria-rowcount={total ?? undefined} aria-colcount={totalColCount} aria-busy={loading} className="border-separate border-spacing-0" style={{ width, tableLayout: 'fixed' }}>
           <thead className="sticky top-0 z-20 bg-(--grid-header-bg)">
             <tr>
               <th scope="col" style={{ width: CHK_W, left: 0 }} className="dg-pin sticky top-0 z-30 box-border h-(--grid-header-height) border-b border-r border-(--grid-border-subtle) bg-(--grid-header-bg) px-(--grid-cell-px)">
@@ -458,6 +553,10 @@ function DataGridInner({ config, roles, authToken, initial }: { config: GridConf
                   ref={(el) => { if (el) el.indeterminate = !pageAllSelected && pageSomeSelected; }}
                   onChange={(e) => setSelected(rows.map(rowId), e.target.checked)} />
               </th>
+              {hasDetail && (
+                <th scope="col" aria-label="Detay" style={{ width: EXP_W, left: CHK_W }}
+                  className="dg-pin sticky top-0 z-30 box-border h-(--grid-header-height) border-b border-r border-(--grid-border-subtle) bg-(--grid-header-bg)" />
+              )}
               {headers.map((h) => {
                 const c = h.column.columnDef.meta as ColumnConfig;
                 const sk = c.sortField ?? c.id;
@@ -508,6 +607,9 @@ function DataGridInner({ config, roles, authToken, initial }: { config: GridConf
             </tr>
             <tr>
               <th className="dg-pin sticky top-(--grid-header-height) z-30 border-b border-r border-(--grid-border-subtle) bg-(--grid-header-bg)" style={{ left: 0 }} />
+              {hasDetail && (
+                <th className="dg-pin sticky top-(--grid-header-height) z-30 border-b border-r border-(--grid-border-subtle) bg-(--grid-header-bg)" style={{ left: CHK_W }} />
+              )}
               {vcols.map((col) => {
                 const c = col.columnDef.meta as ColumnConfig;
                 const left = leftOf(c.id);
@@ -520,30 +622,94 @@ function DataGridInner({ config, roles, authToken, initial }: { config: GridConf
             </tr>
           </thead>
           <tbody ref={tbodyRef} onKeyDown={handleGridKeyDown} className={loading && rows.length ? 'opacity-60 transition-opacity' : ''}>
-            {!error && table.getRowModel().rows.map((r, i) => (
-              <tr key={String(r.original.id ?? i)} style={{ height: 'var(--grid-row-height)' }} aria-rowindex={from + i} aria-selected={isSel(rowId(r.original))}
-                onClick={(e) => { if (!(e.target as HTMLElement).closest('button,a,input,select,[data-no-select]')) clickRow(i, e.shiftKey); }}
-                className={`dg-row group cursor-default border-b border-(--grid-row-border) ${isSel(rowId(r.original)) ? 'bg-(--grid-row-selected) hover:bg-(--grid-row-selected-hover)' : 'hover:bg-(--grid-row-hover)'}`}>
-                <td data-r={i} data-c={0} tabIndex={i === 0 ? 0 : -1}
-                  className="dg-pin sticky z-10 border-b border-r border-(--grid-row-border) px-(--grid-cell-px) focus:outline-2 focus:-outline-offset-2 focus:outline-(--grid-focus-ring)" style={{ width: CHK_W, left: 0 }}>
-                  <input type="checkbox" aria-label={`Satırı seç: ${String(r.original.orderNo ?? r.original.sku ?? r.original.id)}`} checked={isSel(rowId(r.original))}
-                    onClick={(e) => { e.stopPropagation(); clickRow(i, (e as unknown as MouseEvent).shiftKey); }} onChange={() => {}} />
-                </td>
-                {r.getVisibleCells().map((cell, ci) => {
-                  const c = cell.column.columnDef.meta as ColumnConfig;
-                  const emph = c.emphasis?.(r.original);
-                  return (
-                    <td key={cell.id} data-r={i} data-c={ci + 1} tabIndex={-1} style={{ width: cell.column.getSize(), left: leftOf(c.id) }}
-                      className={`${leftOf(c.id) !== undefined ? 'dg-pin sticky z-10' : ''} overflow-hidden border-b border-(--grid-row-border) px-(--grid-cell-px) text-xs focus:outline-2 focus:-outline-offset-2 focus:outline-(--grid-focus-ring) ${alignCls[c.align ?? 'left']} ${emph === 'danger' ? 'font-semibold text-(--grid-danger-text)' : emph === 'warn' ? 'font-semibold text-(--grid-warn-text)' : ''}`}>
-                      {flexRender(cell.column.columnDef.cell, cell.getContext())}
+            {!error && table.getRowModel().rows.map((r, i) => {
+              const id = rowId(r.original);
+              const rowLabel = String(r.original.orderNo ?? r.original.sku ?? r.original.id);
+              const detailState = hasDetail ? expanded[id] : undefined;
+              const isExpanded = !!detailState;
+              const dataColOffset = hasDetail ? 2 : 1;
+              return (
+                <Fragment key={String(r.original.id ?? i)}>
+                  <tr style={{ height: 'var(--grid-row-height)' }} aria-rowindex={from + i} aria-selected={isSel(id)}
+                    onClick={(e) => { if (!(e.target as HTMLElement).closest('button,a,input,select,[data-no-select]')) clickRow(i, e.shiftKey); }}
+                    className={`dg-row group cursor-default border-b border-(--grid-row-border) ${isSel(id) ? 'bg-(--grid-row-selected) hover:bg-(--grid-row-selected-hover)' : 'hover:bg-(--grid-row-hover)'}`}>
+                    <td data-r={i} data-c={0} tabIndex={i === 0 ? 0 : -1}
+                      className="dg-pin sticky z-10 border-b border-r border-(--grid-row-border) px-(--grid-cell-px) focus:outline-2 focus:-outline-offset-2 focus:outline-(--grid-focus-ring)" style={{ width: CHK_W, left: 0 }}>
+                      <input type="checkbox" aria-label={`Satırı seç: ${rowLabel}`} checked={isSel(id)}
+                        onClick={(e) => { e.stopPropagation(); clickRow(i, (e as unknown as MouseEvent).shiftKey); }} onChange={() => {}} />
                     </td>
-                  );
-                })}
-              </tr>
-            ))}
+                    {hasDetail && (
+                      <td data-r={i} data-c={1} data-expand="true" tabIndex={-1}
+                        className="dg-pin sticky z-10 border-b border-r border-(--grid-row-border) px-1 text-center focus:outline-2 focus:-outline-offset-2 focus:outline-(--grid-focus-ring)" style={{ width: EXP_W, left: CHK_W }}>
+                        <button
+                          type="button"
+                          data-no-select
+                          aria-expanded={isExpanded}
+                          aria-label={`${isExpanded ? 'Detayı kapat' : 'Detayı aç'}: ${rowLabel}`}
+                          onClick={(e) => { e.stopPropagation(); toggleExpand(r.original); }}
+                          className="inline-flex h-5 w-5 items-center justify-center rounded-(--grid-control-radius) text-(--grid-text-muted) hover:bg-(--grid-control-hover) hover:text-(--grid-text)"
+                        >
+                          {isExpanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                        </button>
+                      </td>
+                    )}
+                    {r.getVisibleCells().map((cell, ci) => {
+                      const c = cell.column.columnDef.meta as ColumnConfig;
+                      const emph = c.emphasis?.(r.original);
+                      return (
+                        <td key={cell.id} data-r={i} data-c={ci + dataColOffset} tabIndex={-1} style={{ width: cell.column.getSize(), left: leftOf(c.id) }}
+                          className={`${leftOf(c.id) !== undefined ? 'dg-pin sticky z-10' : ''} overflow-hidden border-b border-(--grid-row-border) px-(--grid-cell-px) text-xs focus:outline-2 focus:-outline-offset-2 focus:outline-(--grid-focus-ring) ${alignCls[c.align ?? 'left']} ${emph === 'danger' ? 'font-semibold text-(--grid-danger-text)' : emph === 'warn' ? 'font-semibold text-(--grid-warn-text)' : ''}`}>
+                          {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                  {isExpanded && config.detail && (
+                    <tr data-testid={`detail-row-${id}`} className="bg-(--grid-surface-subtle)">
+                      <td colSpan={totalColCount} className="border-b border-(--grid-border-subtle) p-0">
+                        <div
+                          className="sticky left-0 box-border px-4 py-3 text-xs text-(--grid-text)"
+                          style={{ width: viewportW > 0 ? viewportW : '100%' }}
+                        >
+                          {detailState.status === 'loading' && (
+                            <div role="status" className="flex items-center gap-2 text-(--grid-text-muted)">
+                              <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                              Detay yükleniyor…
+                            </div>
+                          )}
+                          {detailState.status === 'err' && (
+                            <div role="alert" className="flex items-center gap-3 text-(--grid-danger-text)">
+                              <AlertTriangle className="h-4 w-4 shrink-0" />
+                              <span>{detailState.error}</span>
+                              <button
+                                type="button"
+                                onClick={() => loadDetail(r.original)}
+                                className="rounded-(--grid-control-radius) border border-(--grid-danger-border) bg-(--grid-danger-bg) px-2.5 py-0.5 text-xs font-medium hover:opacity-90"
+                              >
+                                Tekrar dene
+                              </button>
+                            </div>
+                          )}
+                          {detailState.status === 'ok' && (
+                            config.detail.isEmpty?.(detailState.data) ? (
+                              <div role="status" className="text-(--grid-text-muted)">
+                                {config.detail.emptyText ?? 'Detay kaydı yok.'}
+                              </div>
+                            ) : (
+                              config.detail.render({ row: r.original, data: detailState.data })
+                            )
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  )}
+                </Fragment>
+              );
+            })}
             {loading && rows.length === 0 && Array.from({ length: 12 }).map((_, i) => (
               <tr key={`sk${i}`} style={{ height: ROW_H }}>
                 <td />
+                {hasDetail && <td />}
                 {vcols.map((c) => <td key={c.id} className="px-2"><div className="h-2.5 animate-pulse rounded bg-slate-200" /></td>)}
               </tr>
             ))}

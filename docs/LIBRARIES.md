@@ -15,10 +15,10 @@ Tüm üçüncü parti kütüphaneler ticari kullanıma açık (permissive) lisan
 | `lucide-react` | `^0.475.0` | SVG icons / İkon seti | ISC |
 | `tailwindcss`, `@tailwindcss/vite` | `^4.0.9` | Utility styling & CSS theme variables / Stil ve tema değişkenleri | MIT |
 | `typescript` | `^5.7.3` | Static typing / Tip güvenliği | Apache-2.0 |
-| `vite`, `@vitejs/plugin-react` | `^6.2.0` | Dev server & production bundler / Geliştirme ve derleme | MIT |
+| `vite` / `@vitejs/plugin-react` | `^6.2.0` / `^4.3.4` | Dev server & production bundler / Geliştirme ve derleme | MIT |
 | `vitest` (dev) | `^5.1.2` | Unit & render benchmark runner / Test koşucusu | MIT |
-| `jsdom` (dev) | `^26.x` | Browser DOM test environment / Test DOM ortamı | MIT |
-| `@testing-library/react`, `@testing-library/user-event` (dev) | `^16.x` | Component behavior tests / Bileşen testleri | MIT |
+| `jsdom` (dev) | `^29.1.1` | Browser DOM test environment / Test DOM ortamı | MIT |
+| `@testing-library/react` / `@testing-library/user-event` (dev) | `^16.3.3` / `^14.6.15` | Component behavior tests / Bileşen testleri | MIT |
 
 ## Backend (`backend/Wms.Api` & `backend/Wms.Api.Tests`)
 

@@ -38,6 +38,8 @@ CASES = [
     ("Sort (customerName asc, tr_icu)", "/api/grids/orders/query", {"page": 1, "pageSize": 50, "sort": [{"field": "customerName", "dir": "asc"}]}, 1000),
     ("Sort (status asc, tr_icu)", "/api/grids/orders/query", {"page": 1, "pageSize": 50, "sort": [{"field": "status", "dir": "asc"}]}, 1000),
     ("Column filter (status=Bekliyor)", "/api/grids/orders/query", {"page": 1, "pageSize": 50, "filters": [{"field": "status", "op": "in", "values": ["Bekliyor"]}]}, 1000),
+    ("Sparse int filter (quantity > 999)", "/api/grids/orders/query", {"page": 1, "pageSize": 50, "sort": [{"field": "orderDate", "dir": "desc"}], "filters": [{"field": "quantity", "op": "gt", "value": "999"}]}, 1000),
+    ("Sparse int filter (stockQty >= 1.250)", "/api/grids/catalog-products/query", {"page": 1, "pageSize": 50, "sort": [{"field": "updatedAt", "dir": "desc"}], "filters": [{"field": "stockQty", "op": "gte", "value": "1.250"}]}, 1000),
     ("Decimal comma filter (price <= 100,50)", "/api/grids/catalog-products/query", {"page": 1, "pageSize": 50, "filters": [{"field": "unitPrice", "op": "lte", "value": "100,50"}]}, 1000),
     ("Full-table contains ('istanbul')", "/api/grids/orders/query", {"page": 1, "pageSize": 50, "search": "istanbul"}, 1000),
     ("Full-table contains ('SO-05')", "/api/grids/orders/query", {"page": 1, "pageSize": 50, "search": "SO-05"}, 1000),
@@ -53,6 +55,14 @@ def post(path, body):
         data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {TOKEN}"},
     )
+    t0 = time.perf_counter()
+    with urllib.request.urlopen(req) as r:
+        r.read()
+    return (time.perf_counter() - t0) * 1000
+
+
+def get_timed(path):
+    req = urllib.request.Request(ROOT + path, headers={"Authorization": f"Bearer {TOKEN}"})
     t0 = time.perf_counter()
     with urllib.request.urlopen(req) as r:
         r.read()
@@ -75,6 +85,14 @@ for name, path, body, target in CASES:
     ok = p95 <= target
     all_ok = all_ok and ok
     print(f"{name:<42} {f'<= {target} ms':>9} {p50:>6.1f}ms {p95:>6.1f}ms {mx:>6.1f}ms  {'PASS' if ok else 'FAIL'}")
+
+# Row detail benchmark (target <= 500 ms)
+get_timed("/api/grids/orders/1/detail")  # warm-up
+detail_times = [get_timed(f"/api/grids/orders/{i + 1}/detail") for i in range(RUNS)]
+dp50, dp95, dmx = pct(detail_times, 50), pct(detail_times, 95), max(detail_times)
+dok = dp95 <= 500
+all_ok = all_ok and dok
+print(f"{'Row detail (GET /orders/{id}/detail)':<42} {'<= 500 ms':>9} {dp50:>6.1f}ms {dp95:>6.1f}ms {dmx:>6.1f}ms  {'PASS' if dok else 'FAIL'}")
 
 # Concurrent screen-load test (5 and 10 simultaneous initial loads)
 print("\nConcurrent initial-load benchmark (default sort, orders):")

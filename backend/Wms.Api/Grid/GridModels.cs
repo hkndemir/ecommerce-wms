@@ -10,7 +10,8 @@ public sealed record GridColumn(
     bool Sortable = true,
     bool Filterable = true,
     bool Searchable = false,
-    bool Exportable = true);
+    bool Exportable = true,
+    bool IsInteger = false);
 
 public sealed record GridTab(string Key, string Sql);
 

@@ -90,6 +90,7 @@ public sealed class GridQueryBuilder(GridDefinition def)
     }
 
     static readonly Regex DotThousandsRegex = new(@"^\d{1,3}(\.\d{3})+$", RegexOptions.Compiled);
+    static readonly Regex SingleDotThousandsRegex = new(@"^[1-9]\d{0,2}\.\d{3}$", RegexOptions.Compiled);
     static readonly Regex CommaThousandsRegex = new(@"^\d{1,3}(,\d{3})+$", RegexOptions.Compiled);
     static readonly Regex DigitsRegex = new(@"^\d+$", RegexOptions.Compiled);
 
@@ -166,7 +167,9 @@ public sealed class GridQueryBuilder(GridDefinition def)
             var fracPart = s[(idx + 1)..];
             if (intPart.Length == 0 || fracPart.Length == 0)
                 throw new GridValidationException("Geçersiz sayı");
-            normalized = s;
+            // Turkish grid displays thousands with '.' (e.g. "1.250", "12.500"): treat [1-9]d{0,2}.ddd as thousands,
+            // while keeping "0.125", "100.50", and "100.5" as dot-decimals.
+            normalized = SingleDotThousandsRegex.IsMatch(s) ? intPart + fracPart : s;
         }
         else if (dotCount > 1)
         {
@@ -190,6 +193,8 @@ public sealed class GridQueryBuilder(GridDefinition def)
             case "empty": return $"{col} IS NULL";
             case "notEmpty": return $"{col} IS NOT NULL";
         }
+        if (c.IsInteger) return IntegerFilter(col, f, P);
+
         if (f.Op == "between") return $"{col} BETWEEN {P(ParseNumber(f.Value))} AND {P(ParseNumber(f.Value2))}";
         var op = f.Op switch
         {
@@ -197,6 +202,64 @@ public sealed class GridQueryBuilder(GridDefinition def)
             _ => throw new GridValidationException($"Geçersiz sayı koşulu: {f.Op}")
         };
         return $"{col} {op} {P(ParseNumber(f.Value))}";
+    }
+
+    /// <summary>
+    /// Emits native int4 parameters for integer columns so PostgreSQL uses column histograms
+    /// instead of casting integer -> numeric and falling back to an expensive index scan.
+    /// </summary>
+    static string IntegerFilter(string col, FilterSpec f, Func<object, string> P)
+    {
+        if (f.Op == "between")
+        {
+            var loDec = Math.Ceiling(ParseNumber(f.Value));
+            var hiDec = Math.Floor(ParseNumber(f.Value2));
+            if (loDec > hiDec || loDec > int.MaxValue || hiDec < int.MinValue) return "FALSE";
+            int lo = loDec < int.MinValue ? int.MinValue : (int)loDec;
+            int hi = hiDec > int.MaxValue ? int.MaxValue : (int)hiDec;
+            return $"{col} BETWEEN {P(lo)} AND {P(hi)}";
+        }
+
+        var d = ParseNumber(f.Value);
+        bool isExactInt = decimal.Truncate(d) == d && d >= int.MinValue && d <= int.MaxValue;
+
+        switch (f.Op)
+        {
+            case "eq":
+                return isExactInt ? $"{col} = {P((int)d)}" : "FALSE";
+            case "ne":
+                return isExactInt ? $"{col} <> {P((int)d)}" : $"{col} IS NOT NULL";
+            case "gt":
+            {
+                var floor = Math.Floor(d);
+                if (floor >= int.MaxValue) return "FALSE";
+                if (floor < int.MinValue) return $"{col} IS NOT NULL";
+                return $"{col} > {P((int)floor)}";
+            }
+            case "gte":
+            {
+                var ceil = Math.Ceiling(d);
+                if (ceil > int.MaxValue) return "FALSE";
+                if (ceil <= int.MinValue) return $"{col} IS NOT NULL";
+                return $"{col} >= {P((int)ceil)}";
+            }
+            case "lt":
+            {
+                var ceil = Math.Ceiling(d);
+                if (ceil <= int.MinValue) return "FALSE";
+                if (ceil > int.MaxValue) return $"{col} IS NOT NULL";
+                return $"{col} < {P((int)ceil)}";
+            }
+            case "lte":
+            {
+                var floor = Math.Floor(d);
+                if (floor < int.MinValue) return "FALSE";
+                if (floor >= int.MaxValue) return $"{col} IS NOT NULL";
+                return $"{col} <= {P((int)floor)}";
+            }
+            default:
+                throw new GridValidationException($"Geçersiz sayı koşulu: {f.Op}");
+        }
     }
 
     static string DateFilter(GridColumn c, FilterSpec f, Func<object, string> P)

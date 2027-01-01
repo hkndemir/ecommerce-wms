@@ -7,6 +7,13 @@ namespace Wms.Api.Grid;
 public static class OrderGrid
 {
     public sealed record CellPatch(string Field, string Value);
+    public sealed record OrderDetailItem(string Sku, string ProductName, int Quantity);
+
+    private static readonly string[] DetailAdjectives =
+        ["Kablosuz", "Akıllı", "Ergonomik", "Profesyonel", "Taşınabilir", "İnce", "Işıklı", "Mekanik", "Katlanabilir", "Hızlı"];
+    private static readonly string[] DetailNouns =
+        ["Kulaklık", "Klavye", "Şarj Kablosu", "Termos", "Web Kamerası", "Monitör Standı", "Güç Kaynağı", "Masa Lambası", "Sırt Çantası", "Hoparlör"];
+    private static readonly string[] DetailPrefixes = ["ELK", "AKS", "EVY", "OFS", "OYN", "SES", "AYD", "GYB"];
 
     public static readonly GridDefinition Definition = new(
         Key: "orders",
@@ -26,9 +33,9 @@ public static class OrderGrid
             new("carrier", "carrier", ColType.List),
             new("priority", "priority", ColType.List),
             new("status", "status", ColType.List),
-            new("lineCount", "line_count", ColType.Number),
-            new("quantity", "quantity", ColType.Number),
-            new("progressPct", "progress_pct", ColType.Number),
+            new("lineCount", "line_count", ColType.Number, IsInteger: true),
+            new("quantity", "quantity", ColType.Number, IsInteger: true),
+            new("progressPct", "progress_pct", ColType.Number, IsInteger: true),
             new("progressLabel", "progress_label", ColType.Text, Filterable: false, Sortable: false),
             new("cutoffAt", "cutoff_at", ColType.Date),
             new("orderType", "order_type", ColType.List),
@@ -99,6 +106,41 @@ public static class OrderGrid
             while (await r.ReadAsync(ct)) list.Add(new { id = r.GetInt32(0), name = r.GetString(1) });
             return Results.Ok(list);
         });
+
+        // Order row detail endpoint: single PK lookup (< 1 ms) with server-side JWT authorization
+        g.MapGet("/{id:long}/detail", async (long id, HttpContext http, CancellationToken ct) =>
+        {
+            if (GridAuth.RequireRole(http, Definition.ReadRole) is { } authErr) return authErr;
+            await using var cmd = ds.CreateCommand("SELECT order_no, line_count, quantity FROM orders WHERE id = @id");
+            cmd.Parameters.AddWithValue("id", id);
+            await using var r = await cmd.ExecuteReaderAsync(ct);
+            if (!await r.ReadAsync(ct)) return Results.NotFound(new { error = "Sipariş bulunamadı" });
+            var orderNo = r.GetString(0);
+            var lineCount = r.GetInt32(1);
+            var totalQty = r.GetInt32(2);
+            var items = BuildOrderDetailItems(id, lineCount, totalQty);
+            return Results.Ok(new { orderId = id, orderNo, lineCount, totalQuantity = totalQty, items });
+        });
+    }
+
+    /// <summary>Deterministically generates order line items whose count equals lineCount and quantity sum equals totalQuantity.</summary>
+    public static List<OrderDetailItem> BuildOrderDetailItems(long orderId, int lineCount, int totalQuantity)
+    {
+        if (lineCount <= 0) return [];
+        int baseQty = totalQuantity / lineCount;
+        int rem = totalQuantity % lineCount;
+        var items = new List<OrderDetailItem>(lineCount);
+        for (int i = 0; i < lineCount; i++)
+        {
+            long seed = Math.Abs(orderId * 31L + i * 17L);
+            var prefix = DetailPrefixes[(int)(seed % DetailPrefixes.Length)];
+            var skuNum = (int)(100000 + (seed * 7919L) % 899999);
+            var adj = DetailAdjectives[(int)((seed / 7) % DetailAdjectives.Length)];
+            var noun = DetailNouns[(int)((seed / 13) % DetailNouns.Length)];
+            var qty = baseQty + (i < rem ? 1 : 0);
+            items.Add(new OrderDetailItem($"{prefix}-{skuNum}", $"{adj} {noun}", qty));
+        }
+        return items;
     }
 
     public static void BindSetPriorityValues(JsonElement? values, List<NpgsqlParameter> prms)

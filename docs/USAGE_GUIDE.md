@@ -20,7 +20,8 @@ This guide explains step by step how any developer can adopt, extend, and config
 10. [HTTP API Contract & Examples](#10-http-api-contract--examples)
 11. [Keyboard Navigation & Accessibility](#11-keyboard-navigation--accessibility)
 12. [Footer Upload Hook & Theming](#12-footer-upload-hook--theming)
-13. [Troubleshooting & Common Pitfalls](#13-troubleshooting--common-pitfalls)
+13. [Row Expansion & Detail Panels (`GridConfig.detail`)](#13-row-expansion--detail-panels-gridconfigdetail)
+14. [Troubleshooting & Common Pitfalls](#14-troubleshooting--common-pitfalls)
 
 ---
 
@@ -39,7 +40,7 @@ The Data-Grid architecture is **100% configuration-driven**. Adding a new list s
 - **Backend database connection (`backend/Wms.Api/appsettings.json` or env):**
   - `ConnectionStrings:DefaultConnection` (or env var `ConnectionStrings__DefaultConnection`)
 - **JWT signing key:**
-  - `Auth:SigningKey` (at least **32 characters**; falls back to a development default if omitted — always override with a strong secret in production).
+  - `Auth:SigningKey` (at least **32 characters**). Outside `Development`, `Auth:SigningKey` is **mandatory**—the API refuses to start without it. A built-in fallback key is allowed only in `Development`.
 - **Frontend API base URL (`web/.env` or build arg):**
   - `VITE_API_URL` — defaults to `http://localhost:5050`. Set to an empty string (`""`) when serving behind a same-origin reverse proxy (e.g., Docker/Nginx).
 
@@ -511,7 +512,7 @@ Filter popovers portal to `document.body` and automatically clamp to viewport ed
 | Column Type | Supported `op` Values | Required Fields | Behavior Notes |
 |---|---|---|---|
 | `text` | `contains`, `notContains`, `equals`, `startsWith`, `endsWith`, `empty`, `notEmpty` | `value` (except `empty`/`notEmpty`) | Turkish case-insensitive via `tr_lower()` (`İ/i`, `I/ı`). Escapes `%`, `_`, `\`. Input debounces 300 ms. |
-| `number` | `eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `between`, `empty`, `notEmpty` | `between`: `value` + `value2`; `empty`/`notEmpty`: none; others: `value` | Strictly parses both Turkish (`100,50`, `1.250,50`) and dot-decimal (`100.50`, `1,250.50`) formats. |
+| `number` | `eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `between`, `empty`, `notEmpty` | `between`: `value` + `value2`; `empty`/`notEmpty`: none; others: `value` | Strictly parses Turkish decimal commas (`100,50`, `1.250,50`), Turkish dotted thousands (`1.250`, `1.000.000`), and dot decimals (`100.50`, `0.125`). Columns with `IsInteger: true` bind native `int4` parameters. |
 | `date` / `datetime` | `today`, `yesterday`, `last7`, `last30`, `thisMonth`, `before`, `after`, `between`, `empty`, `notEmpty` | `before`/`after`: `value` (ISO-8601); `between`: `value` + `value2` | Day and month boundaries anchored to `Europe/Istanbul` (index-sargable). UI waits until required date input(s) are filled before querying. |
 | `list` | `in`, `notIn` | `values: string[]` | Multi-select checkboxes + Exclude toggle (`notIn` includes `NULL` rows). |
 | `bool` | `all`, `yes`, `no` | None | Choosing `all` clears the filter. |
@@ -806,7 +807,38 @@ Example: compact density and custom brand palette for a specific screen:
 
 ---
 
-## 13. Troubleshooting & Common Pitfalls
+## 13. Row Expansion & Detail Panels (`GridConfig.detail`)
+
+Any screen can opt into server-loaded per-row detail panels purely via configuration—screens that omit `detail` (such as Product Catalog) do not render an expand button or column.
+
+### Configuration (`RowDetailConfig`)
+
+```tsx
+export const ordersConfig: GridConfig = {
+  screenKey: 'orders',
+  baseUrl: '/api/grids/orders',
+  editPermission: 'wms.operator', // Disables inline dropdown/checkbox when user lacks this role
+  detail: {
+    url: (row) => `/api/grids/orders/${row.id}/detail`,
+    isEmpty: (d) => !(d as OrderDetailPayload)?.items?.length,
+    emptyText: 'Bu siparişe ait ürün satırı bulunamadı.',
+    render: ({ data }) => <OrderDetailView data={data as OrderDetailPayload} />,
+  },
+  columns: [/* ... */],
+};
+```
+
+- **Lazy & Cancellable:** Detail data is requested only when a row is expanded (`GET /api/grids/{screen}/{id}/detail` with `Authorization: Bearer`) and never added to the main list query. Collapsing a row or refreshing/changing page/sort/search/filter/tab aborts any in-flight detail request via `AbortController` and collapses open rows.
+- **Selection Isolation & Multi-Open:** Clicking or toggling the expand button next to the checkbox never alters row selection or the selected counter. Multiple rows may remain expanded at once.
+- **Viewport-Sticky Layout:** Expanded panels use `sticky left-0` sized to the scroll container's visible `clientWidth`, so they remain readable during horizontal scrolling.
+- **Isolated Row States:** Loading, empty, and error states (with per-row **"Tekrar dene"** retry) appear solely inside that row's detail area while the rest of the grid stays interactive.
+- **Keyboard & Accessibility:** Expand buttons expose `aria-expanded` and respond to `Enter` and `Space`; `Tab` reaches controls inside the detail area; arrow-key row navigation skips smoothly across expanded rows.
+- **Persistence & Export:** Expanded rows are never persisted to `/layout` and never included in CSV exports.
+- **Server Authorization & Integer Columns:** Detail endpoints enforce JWT authorization via `GridAuth.RequireRole(http, Definition.ReadRole)`. For integer columns (`int4`), set `IsInteger: true` on `GridColumn` so PostgreSQL receives native `int` parameters and uses column histograms accurately.
+
+---
+
+## 14. Troubleshooting & Common Pitfalls
 
 | Symptom / Error | Likely Cause | Fix |
 |---|---|---|

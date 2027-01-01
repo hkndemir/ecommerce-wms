@@ -40,12 +40,16 @@ function defaultSpec(col: ColumnConfig): CellSpec {
   }
 }
 
-export interface CellCtx { save: (row: Row, field: string, value: string) => Promise<void> }
+export interface CellCtx {
+  save: (row: Row, field: string, value: string) => Promise<void>;
+  canEdit: (col: ColumnConfig) => boolean;
+}
 
-function Dropdown({ value, options, onChange, label }: { value: string; options: { value: string; label: string }[]; onChange: (v: string) => Promise<void>; label: string }) {
+function Dropdown({ value, options, onChange, label, disabled }: { value: string; options: { value: string; label: string }[]; onChange: (v: string) => Promise<void>; label: string; disabled?: boolean }) {
   const [busy, setBusy] = useState(false);
   return (
-    <select data-no-select aria-label={label} disabled={busy} value={value} className="h-6 w-full rounded-(--grid-control-radius) border border-(--grid-border) bg-(--grid-surface) text-xs text-(--grid-text)"
+    <select data-no-select aria-label={label} disabled={busy || disabled} value={value}
+      className="h-6 w-full rounded-(--grid-control-radius) border border-(--grid-border) bg-(--grid-surface) text-xs text-inherit disabled:cursor-not-allowed disabled:opacity-65"
       onClick={(e) => e.stopPropagation()}
       onChange={async (e) => { setBusy(true); try { await onChange(e.target.value); } finally { setBusy(false); } }}>
       {options.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
@@ -91,11 +95,18 @@ export function renderCell(col: ColumnConfig, row: Row, ctx?: CellCtx): ReactNod
         </div>
       );
     }
-    case 'checkbox':
-      return <input data-no-select type="checkbox" aria-label={col.header} checked={!!value} onClick={(e) => e.stopPropagation()}
-        onChange={(e) => ctx?.save(row, col.id, String(e.target.checked))} />;
-    case 'dropdown':
-      return <Dropdown label={col.header} value={str} options={spec.options} onChange={(v) => ctx?.save(row, col.id, v) ?? Promise.resolve()} />;
+    case 'checkbox': {
+      const editable = ctx ? ctx.canEdit(col) : true;
+      return <input data-no-select type="checkbox" aria-label={col.header} disabled={!editable} checked={!!value}
+        className="disabled:cursor-not-allowed disabled:opacity-60"
+        onClick={(e) => e.stopPropagation()}
+        onChange={(e) => { if (editable) void ctx?.save(row, col.id, String(e.target.checked)); }} />;
+    }
+    case 'dropdown': {
+      const editable = ctx ? ctx.canEdit(col) : true;
+      return <Dropdown label={col.header} value={str} options={spec.options} disabled={!editable}
+        onChange={(v) => (editable && ctx ? ctx.save(row, col.id, v) : Promise.resolve())} />;
+    }
     case 'button':
       return <button data-no-select type="button" className="rounded-(--grid-control-radius) border border-(--grid-border) bg-(--grid-surface) px-2 py-0.5 text-[11px] text-(--grid-text) hover:bg-(--grid-control-hover)"
         onClick={(e) => { e.stopPropagation(); spec.onClick(row); }}>{spec.label}</button>;

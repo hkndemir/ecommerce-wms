@@ -74,7 +74,7 @@ describe('DataGrid component (E2E behavior, security, and render performance)', 
     expect(await screen.findByRole('dialog', { name: 'Veri yükle' })).toBeTruthy();
   });
 
-  it('reuses the same idempotencyKey when retrying after a lost response, then rotates after success', async () => {
+  it('reuses the same idempotencyKey across lost response and 401 retries, rotating only after 200 OK', async () => {
     const keys: string[] = [];
     let attempt = 0;
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
@@ -87,6 +87,7 @@ describe('DataGrid component (E2E behavior, security, and render performance)', 
         keys.push(body.idempotencyKey);
         attempt++;
         if (attempt === 1) throw new TypeError('Failed to fetch'); // Simulate lost response
+        if (attempt === 2) return new Response(JSON.stringify({ error: 'Oturum gerekli' }), { status: 401 }); // 401 after uncertain attempt
         return new Response(JSON.stringify({ selected: 1, updated: 1, failed: 0 }), { status: 200 });
       }
       return new Response('{}', { status: 200 });
@@ -103,16 +104,22 @@ describe('DataGrid component (E2E behavior, security, and render performance)', 
     await waitFor(() => expect(keys.length).toBe(1));
     await waitFor(() => expect((btn as HTMLButtonElement).disabled).toBe(false));
 
-    // Attempt 2: user retries after lost response -> MUST send the exact same idempotencyKey
+    // Attempt 2: server responds 401 -> MUST reuse key[0] AND NOT delete it
     fireEvent.click(btn);
     await waitFor(() => expect(keys.length).toBe(2));
     expect(keys[1]).toBe(keys[0]);
     await waitFor(() => expect((btn as HTMLButtonElement).disabled).toBe(false));
 
-    // Attempt 3: intentional new action after confirmed 200 OK -> MUST rotate to a new key
+    // Attempt 3: succeeds with 200 OK -> MUST STILL send key[0] so mutation is never applied twice
     fireEvent.click(btn);
     await waitFor(() => expect(keys.length).toBe(3));
-    expect(keys[2]).not.toBe(keys[1]);
+    expect(keys[2]).toBe(keys[0]);
+    await waitFor(() => expect((btn as HTMLButtonElement).disabled).toBe(false));
+
+    // Attempt 4: intentional new action after confirmed 200 OK -> MUST rotate to a fresh key
+    fireEvent.click(btn);
+    await waitFor(() => expect(keys.length).toBe(4));
+    expect(keys[3]).not.toBe(keys[2]);
   });
 
   it('clears stale rows and shows a Turkish error alert when /query fails', async () => {
@@ -283,6 +290,12 @@ describe('DataGrid component (E2E behavior, security, and render performance)', 
     expect(dialog.style.position).toBe('fixed');
     expect(parseFloat(dialog.style.left)).toBeGreaterThanOrEqual(8);
     expect(screen.getByRole('button', { name: 'İçerir' })).toBeTruthy();
+
+    // Focus must move inside the portaled dialog on open, and return to the trigger button on Escape
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(document.activeElement).toBe(triggerBtn);
   });
 
   it('resets Shift-click range anchor across page changes while preserving same-page range selection', async () => {
@@ -483,6 +496,131 @@ describe('DataGrid component (E2E behavior, security, and render performance)', 
 
     fireEvent.keyDown(cell(1, 0), { key: ' ' });
     expect((screen.getByLabelText('Satırı seç: SO-2') as HTMLInputElement).checked).toBe(true);
+  });
+
+  it('disables inline dropdown/checkbox for viewers and keeps emphasis color via text-inherit', async () => {
+    const editConfig: GridConfig = {
+      screenKey: 'edit-test',
+      baseUrl: '/api/grids/orders',
+      editPermission: 'wms.operator',
+      columns: [
+        {
+          id: 'priority', header: 'Öncelik', type: 'list', width: 110,
+          cell: { kind: 'dropdown', options: [{ value: 'Yüksek', label: 'Yüksek' }, { value: 'Normal', label: 'Normal' }] },
+          emphasis: (r) => (r.priority === 'Yüksek' ? 'danger' : undefined),
+        },
+        { id: 'isGift', header: 'Hediye', type: 'bool', width: 80, cell: { kind: 'checkbox' } },
+      ],
+    };
+    mockGridFetch([{ id: 1, priority: 'Yüksek', isGift: true }], 1);
+
+    const { rerender } = render(<DataGrid config={editConfig} roles={['wms.viewer']} />);
+    const select = (await screen.findByLabelText('Öncelik')) as HTMLSelectElement;
+    const chk = screen.getByLabelText('Hediye') as HTMLInputElement;
+    expect(select.disabled).toBe(true);
+    expect(chk.disabled).toBe(true);
+    expect(select.className).toContain('text-inherit');
+    expect(select.closest('td')?.className).toContain('text-(--grid-danger-text)');
+
+    // Operator role enables both controls
+    rerender(<DataGrid config={editConfig} roles={['wms.viewer', 'wms.operator']} />);
+    expect((screen.getByLabelText('Öncelik') as HTMLSelectElement).disabled).toBe(false);
+    expect((screen.getByLabelText('Hediye') as HTMLInputElement).disabled).toBe(false);
+  });
+
+  it('supports configurable row detail expansion with multi-open, abort-on-collapse, isolated retry, keyboard, and auto-collapse', async () => {
+    const rows = [
+      { id: 1, orderNo: 'SO-1', customerName: 'İstanbul A', status: 'Bekliyor' },
+      { id: 2, orderNo: 'SO-2', customerName: 'Ankara B', status: 'İşlemde' },
+      { id: 3, orderNo: 'SO-3', customerName: 'İzmir C', status: 'Bekliyor' },
+    ];
+    let row2Attempts = 0;
+    let row3Aborted = false;
+    const detailHeaders: Record<string, string>[] = [];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      const url = String(input);
+      if (url.endsWith('/layout')) return Promise.resolve(new Response(null, { status: 404 }));
+      if (url.endsWith('/query')) return Promise.resolve(new Response(JSON.stringify({ rows, page: 1, pageSize: 50 }), { status: 200 }));
+      if (url.endsWith('/count')) return Promise.resolve(new Response(JSON.stringify({ total: 3 }), { status: 200 }));
+      if (url.endsWith('/orders/1/detail')) {
+        detailHeaders.push((init?.headers ?? {}) as Record<string, string>);
+        return Promise.resolve(new Response(JSON.stringify({ items: [{ sku: 'ELK-1', name: 'Kulaklık', qty: 2 }] }), { status: 200 }));
+      }
+      if (url.endsWith('/orders/2/detail')) {
+        row2Attempts++;
+        if (row2Attempts === 1) return Promise.resolve(new Response(JSON.stringify({ error: 'Detay servisi geçici hata' }), { status: 500 }));
+        return Promise.resolve(new Response(JSON.stringify({ items: [] }), { status: 200 }));
+      }
+      if (url.endsWith('/orders/3/detail')) {
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            row3Aborted = true;
+            reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+          });
+        });
+      }
+      return Promise.resolve(new Response('{}', { status: 200 }));
+    });
+
+    // Screen WITHOUT detail config has zero expand buttons
+    const { unmount } = render(<DataGrid config={testConfig} authToken="tok-1" />);
+    await waitFor(() => expect(screen.getByText('SO-1')).toBeTruthy());
+    expect(screen.queryByLabelText(/Detayı aç/)).toBeNull();
+    unmount();
+
+    // Screen WITH detail config
+    const detailConfig: GridConfig = {
+      ...testConfig,
+      detail: {
+        url: (r) => `/api/grids/orders/${r.id}/detail`,
+        isEmpty: (d) => !(d as { items?: unknown[] })?.items?.length,
+        emptyText: 'Detay satırı yok.',
+        render: ({ data }) => (
+          <div>{(data as { items: { sku: string; name: string; qty: number }[] }).items.map((x) => `${x.sku}:${x.name}x${x.qty}`).join(',')}</div>
+        ),
+      },
+    };
+
+    const { container } = render(<DataGrid config={detailConfig} authToken="tok-1" roles={['wms.viewer']} />);
+    await waitFor(() => expect(screen.getByText('SO-1')).toBeTruthy());
+
+    // Expand row 1: loads via separate request with Bearer token, does NOT select row 1
+    fireEvent.click(screen.getByLabelText('Detayı aç: SO-1'));
+    expect(await screen.findByText('ELK-1:Kulaklıkx2')).toBeTruthy();
+    expect(detailHeaders[0]?.Authorization).toBe('Bearer tok-1');
+    expect(screen.getByTestId('sel-count').textContent).toContain('Seçim yok');
+    expect(screen.getByLabelText('Detayı kapat: SO-1').getAttribute('aria-expanded')).toBe('true');
+
+    // Expand row 2 simultaneously -> row 2 shows isolated error while row 1 stays open
+    fireEvent.click(screen.getByLabelText('Detayı aç: SO-2'));
+    expect(await screen.findByText('Detay servisi geçici hata')).toBeTruthy();
+    expect(screen.getByText('ELK-1:Kulaklıkx2')).toBeTruthy();
+
+    // Clicking "Tekrar dene" inside row 2 retries and displays empty state
+    fireEvent.click(screen.getByRole('button', { name: 'Tekrar dene' }));
+    expect(await screen.findByText('Detay satırı yok.')).toBeTruthy();
+
+    // Expand row 3 (slow) and immediately collapse -> aborts in-flight fetch
+    fireEvent.click(screen.getByLabelText('Detayı aç: SO-3'));
+    expect(screen.getByText('Detay yükleniyor…')).toBeTruthy();
+    fireEvent.click(screen.getByLabelText('Detayı kapat: SO-3'));
+    expect(row3Aborted).toBe(true);
+
+    // Arrow-key navigation between row 0 and row 1 still works while row 0 is expanded
+    const cell = (r: number, c: number) =>
+      container.querySelector<HTMLTableCellElement>(`tbody td[data-r="${r}"][data-c="${c}"]`)!;
+    cell(0, 1).focus();
+    fireEvent.keyDown(cell(0, 1), { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(cell(1, 1));
+    // Pressing Space on expand cell collapses row 2 without selecting it
+    fireEvent.keyDown(cell(1, 1), { key: ' ' });
+    expect(screen.queryByTestId('detail-row-2')).toBeNull();
+    expect(screen.getByTestId('sel-count').textContent).toContain('Seçim yok');
+
+    // Refreshing the grid collapses all remaining open detail rows
+    fireEvent.click(screen.getByLabelText('Yenile'));
+    await waitFor(() => expect(screen.queryByTestId('detail-row-1')).toBeNull());
   });
 
   it('renders 100 rows x 20 columns within the <= 250 ms budget', async () => {

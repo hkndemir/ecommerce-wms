@@ -20,7 +20,8 @@ Bu kılavuz, projedeki yeniden kullanılabilir **Data-Grid** bileşenini (`web/s
 10. [HTTP API Sözleşmesi ve Örnek İstekler](#10-http-api-sözleşmesi-ve-örnek-istekler)
 11. [Klavye Kısayolları ve Erişilebilirlik](#11-klavye-kısayolları-ve-erişilebilirlik)
 12. [Veri Yükle Kancası ve Tema Özelleştirme](#12-veri-yükle-kancası-ve-tema-özelleştirme)
-13. [Sorun Giderme ve Sık Karşılaşılan Hatalar](#13-sorun-giderme-ve-sık-karşılaşılan-hatalar)
+13. [Satır Açma ve Detay Paneli (`GridConfig.detail`)](#13-satır-açma-ve-detay-paneli-gridconfigdetail)
+14. [Sorun Giderme ve Sık Karşılaşılan Hatalar](#14-sorun-giderme-ve-sık-karşılaşılan-hatalar)
 
 ---
 
@@ -39,7 +40,7 @@ Data-Grid mimarisi **tamamen bildirimsel (konfigürasyon tabanlı)** çalışır
 - **Backend veritabanı bağlantısı (`backend/Wms.Api/appsettings.json` veya env):**
   - `ConnectionStrings:DefaultConnection` (veya ortam değişkeni `ConnectionStrings__DefaultConnection`)
 - **JWT imzalama anahtarı:**
-  - `Auth:SigningKey` (en az **32 karakter**; belirtilmezse geliştirme varsayılanı kullanılır. Üretimde mutlaka güçlü ve gizli bir değer verilmelidir.)
+  - `Auth:SigningKey` (en az **32 karakter**). `Development` ortamı dışında **zorunludur**; tanımlanmazsa uygulama açılmayı reddeder. Kod içi varsayılan anahtar yalnızca `Development` ortamında kullanılır.
 - **Frontend API adresi (`web/.env` veya build argümanı):**
   - `VITE_API_URL` — varsayılan: `http://localhost:5050`. Aynı origin üzerinden reverse proxy (ör. Docker/Nginx) kullanıyorsanız boş string (`""`) verebilirsiniz.
 
@@ -512,7 +513,7 @@ Tüm filtre popover'ları `document.body`'ye portal edilir ve ekran kenarlarınd
 | Kolon Tipi | Desteklenen `op` Değerleri | Gereken Alanlar | Notlar |
 |---|---|---|---|
 | `text` | `contains`, `notContains`, `equals`, `startsWith`, `endsWith`, `empty`, `notEmpty` | `empty`/`notEmpty` hariç `value` | `tr_lower()` ile Türkçe büyük/küçük harf duyarsız (`İ/i`, `I/ı`). `LIKE` özel karakterleri (`%`, `_`, `\`) otomatik kaçırılır. Yazarken 300 ms debounce uygulanır. |
-| `number` | `eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `between`, `empty`, `notEmpty` | `between`: `value` + `value2`; `empty`/`notEmpty`: yok; diğerleri: `value` | Hem Türkçe (`100,50`, `1.250,50`) hem noktalı (`100.50`, `1,250.50`) sayıları doğru ayrıştırır. |
+| `number` | `eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `between`, `empty`, `notEmpty` | `between`: `value` + `value2`; `empty`/`notEmpty`: yok; diğerleri: `value` | Türkçe virgüllü ondalık (`100,50`, `1.250,50`), noktalı binlik (`1.250`, `1.000.000`) ve noktalı ondalık (`100.50`, `0.125`) yazımları doğru ayrıştırır. `IsInteger: true` kolonlara doğal `int4` parametre gönderilir. |
 | `date` / `datetime` | `today`, `yesterday`, `last7`, `last30`, `thisMonth`, `before`, `after`, `between`, `empty`, `notEmpty` | `before`/`after`: `value` (ISO-8601); `between`: `value` + `value2` | Gün ve ay sınırları `Europe/Istanbul` saat dilimine göre hesaplanır. UI, `before`/`after`/`between` seçildiğinde tarih girilmeden eksik istek atmaz. |
 | `list` | `in`, `notIn` | `values: string[]` | Çoklu seçim + "Hariç tut" (`notIn`, `NULL` değerleri de kapsar). |
 | `bool` | `all`, `yes`, `no` | Yok | `all` seçildiğinde filtre kaldırılır. |
@@ -809,7 +810,38 @@ Data-Grid'in tüm görsel kimliği `:root` veya bileşeni saran herhangi bir kap
 
 ---
 
-## 13. Sorun Giderme ve Sık Karşılaşılan Hatalar
+## 13. Satır Açma ve Detay Paneli (`GridConfig.detail`)
+
+Herhangi bir ekran, bileşen koduna dokunmadan yalnızca konfigürasyonla satır altı detay açma özelliğini etkinleştirebilir. `detail` tanımlanmayan ekranlarda (ör. Ürün Kataloğu) açma kolonu ve ok butonu hiç görünmez.
+
+### Konfigürasyon (`RowDetailConfig`)
+
+```tsx
+export const ordersConfig: GridConfig = {
+  screenKey: 'orders',
+  baseUrl: '/api/grids/orders',
+  editPermission: 'wms.operator', // Bu rol yoksa hücre içi dropdown ve checkbox pasif görünür
+  detail: {
+    url: (row) => `/api/grids/orders/${row.id}/detail`,
+    isEmpty: (d) => !(d as OrderDetailPayload)?.items?.length,
+    emptyText: 'Bu siparişe ait ürün satırı bulunamadı.',
+    render: ({ data }) => <OrderDetailView data={data as OrderDetailPayload} />,
+  },
+  columns: [/* ... */],
+};
+```
+
+- **Ayrı İstek ve İptal:** Detay verisi yalnızca satır açıldığında (`Authorization: Bearer` ile ayrı `GET` isteğiyle) yüklenir, liste sorgusuna eklenmez. Satır kapatıldığında veya sayfa/sıralama/arama/filtre/sekme/yenileme değiştiğinde süren istek `AbortController` ile iptal edilir ve açık satırlar kapanır.
+- **Seçimden Bağımsız ve Çoklu Açma:** Checkbox yanındaki ok butonuna basmak satır seçimini ve seçili kayıt sayısını değiştirmez. Aynı anda birden fazla satır açık kalabilir.
+- **Yatay Kaydırmada Sabit Genişlik:** Detay alanı `sticky left-0` ve tablonun görünen `clientWidth` genişliğiyle çizildiği için yatay kaydırmada yerinde kalır.
+- **İzole Durumlar:** Yükleniyor, detay yok ve hata (*"Tekrar dene"* butonuyla) durumları yalnızca ilgili satırın detay alanında görünür; listenin geri kalanı kullanılabilir kalır.
+- **Klavye ve Erişilebilirlik:** Ok butonu `aria-expanded` verir ve `Enter`/`Space` ile çalışır; detay içindeki kontrollere `Tab` ile ulaşılır; ok tuşlarıyla veri satırları arasında gezinme bozulmaz.
+- **Düzen ve CSV:** Açık satırlar kullanıcı düzenine kaydedilmez ve CSV dışa aktarımına eklenmez.
+- **Sunucu Yetkisi ve Tam Sayı Kolonları:** Detay servisi `GridAuth.RequireRole(http, Definition.ReadRole)` ile yetkiyi sunucuda doğrular. PostgreSQL'de `integer` (`int4`) olan kolonlarda `GridColumn` üzerinde `IsInteger: true` işaretlenerek histogram dostu doğal `int` parametre gönderilmesi sağlanır.
+
+---
+
+## 14. Sorun Giderme ve Sık Karşılaşılan Hatalar
 
 | Belirti / Hata | Olası Sebep | Çözüm |
 |---|---|---|

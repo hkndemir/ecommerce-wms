@@ -21,12 +21,15 @@
 | Jump to last page / Son sayfaya atlama (`catalog-products`, `unitPrice asc`) | ≤ 1,000 ms | 89.9 ms | **92.2 ms** | 95.0 ms | PASS / GEÇTİ |
 | Sort / Sıralama (`customerName asc`, Turkish `tr_icu`) | ≤ 1,000 ms | 222.7 ms | **232.9 ms** | 250.0 ms | PASS / GEÇTİ |
 | Sort / Sıralama (`status asc`, Turkish `tr_icu`) | ≤ 1,000 ms | 234.7 ms | **238.0 ms** | 249.1 ms | PASS / GEÇTİ |
-| Column filter / Kolon filtresi (`status = Bekliyor`) | ≤ 1,000 ms | 1.2 ms | **1.8 ms** | 2.0 ms | PASS / GEÇTİ |
-| Decimal comma filter / Virgüllü sayı filtresi (`unitPrice <= 100,50`) | ≤ 1,000 ms | 2.0 ms | **2.2 ms** | 2.3 ms | PASS / GEÇTİ |
+| Column filter / Kolon filtresi (`status = Bekliyor`) | ≤ 1,000 ms | 1.2 ms | **1.8 ms** | 1.8 ms | PASS / GEÇTİ |
+| Sparse int filter / Kayıt bulmayan tam sayı filtresi (`quantity > 999`) | ≤ 1,000 ms | 62.2 ms | **64.2 ms** | 70.5 ms | PASS / GEÇTİ |
+| Sparse int filter / Noktalı binlik filtresi (`stockQty >= 1.250`) | ≤ 1,000 ms | 49.0 ms | **53.3 ms** | 73.9 ms | PASS / GEÇTİ |
+| Decimal comma filter / Virgüllü sayı filtresi (`unitPrice <= 100,50`) | ≤ 1,000 ms | 2.1 ms | **2.7 ms** | 3.9 ms | PASS / GEÇTİ |
 | Full-table contains / Tüm tabloda "içerir" (`istanbul`) | ≤ 1,000 ms | 2.1 ms | **2.3 ms** | 2.4 ms | PASS / GEÇTİ |
-| Full-table contains / Tüm tabloda "içerir" (`SO-05`) | ≤ 1,000 ms | 523.3 ms | **541.3 ms** | 553.3 ms | PASS / GEÇTİ |
-| Total count / Toplam kayıt sayısı (unfiltered) | ≤ 1,000 ms | 28.0 ms | **28.6 ms** | 29.1 ms | PASS / GEÇTİ |
-| Total count / Toplam kayıt sayısı (`İSTANBUL`) | ≤ 1,000 ms | 100.6 ms | **106.7 ms** | 113.4 ms | PASS / GEÇTİ |
+| Full-table contains / Tüm tabloda "içerir" (`SO-05`) | ≤ 1,000 ms | 526.4 ms | **533.6 ms** | 533.7 ms | PASS / GEÇTİ |
+| Total count / Toplam kayıt sayısı (unfiltered) | ≤ 1,000 ms | 19.3 ms | **20.5 ms** | 20.8 ms | PASS / GEÇTİ |
+| Total count / Toplam kayıt sayısı (`İSTANBUL`) | ≤ 1,000 ms | 97.3 ms | **108.5 ms** | 108.9 ms | PASS / GEÇTİ |
+| Row detail / Satır detayı (`GET /api/grids/orders/{id}/detail`) | ≤ 500 ms | 0.8 ms | **1.3 ms** | 2.0 ms | PASS / GEÇTİ |
 
 ---
 
@@ -36,8 +39,8 @@ Because `ix_orders_order_date` is aligned to `(order_date DESC NULLS LAST, id DE
 
 | Concurrency / Eşzamanlı Ekran | p50 | p95 | max |
 |---|---:|---:|---:|
-| 5 concurrent screens | 28.6 ms | **31.3 ms** | 31.3 ms |
-| 10 concurrent screens | 3.1 ms | **9.3 ms** | 9.3 ms |
+| 5 concurrent screens | 2.4 ms | **7.7 ms** | 7.7 ms |
+| 10 concurrent screens | 3.2 ms | **6.9 ms** | 6.9 ms |
 
 ---
 

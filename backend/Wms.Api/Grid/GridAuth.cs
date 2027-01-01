@@ -33,6 +33,24 @@ public sealed class GridTokenService
             ["layout-b"] = new("layout-b", "layout123", "Test Kullanıcı B", ["wms.viewer"]),
         };
 
+    public const string DevFallbackSigningKey = "wms-dev-signing-key-change-in-production-32bytes-minimum-2026!";
+
+    /// <summary>
+    /// Resolves the JWT signing key. Outside Development, an explicit Auth:SigningKey (>= 32 chars) is mandatory;
+    /// refusing to start prevents accepting forged tokens signed with a hardcoded development key.
+    /// </summary>
+    public static string ResolveSigningKey(string? configuredKey, bool isDevelopment)
+    {
+        if (!string.IsNullOrWhiteSpace(configuredKey))
+        {
+            if (configuredKey.Length < 32)
+                throw new InvalidOperationException("Auth:SigningKey must be at least 32 characters.");
+            return configuredKey;
+        }
+        if (isDevelopment) return DevFallbackSigningKey;
+        throw new InvalidOperationException("Auth:SigningKey is required outside the Development environment.");
+    }
+
     public GridTokenService(string signingKey)
     {
         if (string.IsNullOrWhiteSpace(signingKey) || signingKey.Length < 32)

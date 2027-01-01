@@ -4,6 +4,53 @@ import { DataGrid } from '../components/data-grid/DataGrid';
 import { formatDateTime, formatNumber } from '../components/data-grid/format';
 import type { GridConfig, MenuContext, Tone } from '../components/data-grid/types';
 
+interface OrderDetailItem {
+  sku: string;
+  productName: string;
+  quantity: number;
+}
+
+interface OrderDetailPayload {
+  orderId: number;
+  orderNo: string;
+  lineCount: number;
+  totalQuantity: number;
+  items: OrderDetailItem[];
+}
+
+function OrderDetailView({ data }: { data: OrderDetailPayload }) {
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+        <span className="font-semibold text-(--grid-text)">
+          Sipariş satırları — {data.orderNo}
+        </span>
+        <span className="text-(--grid-text-muted)">
+          {formatNumber(data.items.length)} satır · Toplam {formatNumber(data.totalQuantity)} adet
+        </span>
+      </div>
+      <table className="w-full max-w-2xl border-collapse rounded border border-(--grid-border-subtle) bg-(--grid-surface) text-xs">
+        <thead>
+          <tr className="border-b border-(--grid-border-subtle) bg-(--grid-header-bg) text-left text-(--grid-text-secondary)">
+            <th className="px-2.5 py-1 font-semibold">SKU</th>
+            <th className="px-2.5 py-1 font-semibold">Ürün adı</th>
+            <th className="px-2.5 py-1 text-right font-semibold">Adet</th>
+          </tr>
+        </thead>
+        <tbody>
+          {data.items.map((it) => (
+            <tr key={it.sku} className="border-b border-(--grid-row-border) last:border-b-0">
+              <td className="px-2.5 py-1 font-mono text-(--grid-text-secondary)">{it.sku}</td>
+              <td className="px-2.5 py-1 text-(--grid-text)">{it.productName}</td>
+              <td className="px-2.5 py-1 text-right tabular-nums font-medium">{formatNumber(it.quantity)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 function PriorityBulkForm({ ctx, submit, cancel }: { ctx: MenuContext; submit: (v: { priority: string; note: string }) => void; cancel: () => void }) {
   const [priority, setPriority] = useState('Yüksek');
   const [note, setNote] = useState('');
@@ -45,7 +92,14 @@ export const ordersConfig: GridConfig = {
   title: 'Siparişler',
   itemLabel: 'sipariş',
   baseUrl: '/api/grids/orders',
+  editPermission: 'wms.operator',
   searchPlaceholder: 'Sipariş no, müşteri, iş emri…',
+  detail: {
+    url: (row) => `/api/grids/orders/${row.id}/detail`,
+    isEmpty: (d) => !d || !Array.isArray((d as OrderDetailPayload).items) || (d as OrderDetailPayload).items.length === 0,
+    emptyText: 'Bu siparişe ait ürün satırı bulunamadı.',
+    render: ({ data }) => <OrderDetailView data={data as OrderDetailPayload} />,
+  },
   tabs: [
     { key: 'all', label: 'Tümü' }, { key: 'pending', label: 'Bekleyen' }, { key: 'processing', label: 'İşlemde' },
     { key: 'ready', label: 'Hazır' }, { key: 'shipped', label: 'Sevk edildi' }, { key: 'cancelled', label: 'İptal' },

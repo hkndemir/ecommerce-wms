@@ -89,6 +89,11 @@ class AcceptanceTests(unittest.TestCase):
         self.assertEqual(c_comma, c_dot)
         self.assertGreater(c_comma, 0)
         self.assertLess(c_comma, 100_000, "100,50 must be parsed as 100.50, not 10050")
+        # Turkish dotted thousands ("1.250") must be parsed as 1250, NOT 1.25
+        c_thousands = post("/api/grids/catalog-products/count", {
+            "filters": [{"field": "stockQty", "op": "gte", "value": "1.250"}],
+        })["total"]
+        self.assertEqual(c_thousands, 0, "stockQty >= 1.250 must be 0 (not 914k via 1.25)")
 
     def test_list_column_sorting_uses_turkish_collation(self):
         # In Turkish alphabetical order, "İptal" must come BEFORE "Yüklendi"
@@ -99,6 +104,33 @@ class AcceptanceTests(unittest.TestCase):
         })["rows"]
         self.assertGreater(len(rows), 0)
         self.assertEqual(rows[0]["status"], "İptal", "Expected 'İptal' before 'Yüklendi' under tr_icu collation")
+
+    def test_order_row_detail_endpoint_auth_and_totals(self):
+        # Fetch one real order row and verify /detail matches its lineCount and quantity
+        order = post("/api/grids/orders/query", {"page": 1, "pageSize": 10})["rows"][0]
+        req = urllib.request.Request(
+            f"{ROOT}/api/grids/orders/{order['id']}/detail",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+        )
+        with urllib.request.urlopen(req) as r:
+            self.assertEqual(r.status, 200)
+            detail = json.loads(r.read())
+        self.assertEqual(len(detail["items"]), order["lineCount"])
+        self.assertEqual(sum(x["quantity"] for x in detail["items"]), order["quantity"])
+
+        # Unauthenticated request must return 401
+        with self.assertRaises(urllib.error.HTTPError) as ctx401:
+            urllib.request.urlopen(f"{ROOT}/api/grids/orders/{order['id']}/detail")
+        self.assertEqual(ctx401.exception.code, 401)
+
+        # Guest (no wms.viewer) must return 403
+        guest_tok = login("guest", "guest123")
+        with self.assertRaises(urllib.error.HTTPError) as ctx403:
+            urllib.request.urlopen(urllib.request.Request(
+                f"{ROOT}/api/grids/orders/{order['id']}/detail",
+                headers={"Authorization": f"Bearer {guest_tok}"},
+            ))
+        self.assertEqual(ctx403.exception.code, 403)
 
 
 if __name__ == "__main__":

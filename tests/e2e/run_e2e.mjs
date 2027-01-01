@@ -213,13 +213,14 @@ async function main() {
         c00.focus();
         c00.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
         const afterRight = document.activeElement?.getAttribute('data-r') + ',' + document.activeElement?.getAttribute('data-c');
+        document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
         document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
         const afterDown = document.activeElement?.getAttribute('data-r') + ',' + document.activeElement?.getAttribute('data-c');
         document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
         return { afterRight, afterDown };
       })()`);
       assert.equal(result.afterRight, '0,1');
-      assert.equal(result.afterDown, '1,1');
+      assert.equal(result.afterDown, '1,2');
       await cdp.waitFor(
         `(document.querySelector('[data-testid="sel-count"]')?.textContent || '').includes('1 sipariş seçildi')`,
         5000,
@@ -227,9 +228,30 @@ async function main() {
       );
     });
 
-    await runTest('6. Second demo (Product Catalog 1M) + Turkish decimal comma filter (<= 100,50)', async () => {
+    await runTest('5b. Row detail expands below row without changing selection and closes on catalog screen', async () => {
+      const beforeSel = await cdp.eval(`document.querySelector('[data-testid="sel-count"]')?.textContent || ''`);
+      await cdp.eval(`document.querySelector('button[aria-label^="Detayı aç:"]').click()`);
+      const detailText = await cdp.waitFor(
+        `(() => {
+          const r = document.querySelector('tr[data-testid^="detail-row-"]');
+          return r && r.innerText.includes('Sipariş satırları') ? r.innerText : null;
+        })()`,
+        5000,
+        'expanded order detail table',
+      );
+      assert.ok(detailText.includes('Toplam'), `Expected totals in detail: ${detailText}`);
+      const afterSel = await cdp.eval(`document.querySelector('[data-testid="sel-count"]')?.textContent || ''`);
+      assert.equal(afterSel, beforeSel, 'Expanding detail must not change selection count');
+      // Collapse back
+      await cdp.eval(`document.querySelector('button[aria-label^="Detayı kapat:"]').click()`);
+      await cdp.waitFor(`!document.querySelector('tr[data-testid^="detail-row-"]')`, 3000, 'detail collapsed');
+    });
+
+    await runTest('6. Second demo (Product Catalog 1M) has no row detail button + Turkish decimal comma filter (<= 100,50)', async () => {
       await cdp.eval(`Array.from(document.querySelectorAll('aside nav button')).find(b => b.textContent.includes('Ürün Kataloğu')).click()`);
       await cdp.waitFor(`document.body.innerText.includes('1–50 / 1.000.000 kayıt')`, 15000, 'catalog 1M loaded');
+      const hasExpandOnCatalog = await cdp.eval(`!!document.querySelector('button[aria-label^="Detayı aç:"]')`);
+      assert.equal(hasExpandOnCatalog, false, 'Product Catalog must not render row detail expand buttons');
 
       // Open Birim fiyat operator popover and pick ≤, then type 100,50
       await cdp.eval(`(() => {

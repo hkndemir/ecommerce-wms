@@ -19,6 +19,7 @@ export const productCatalogConfig: GridConfig = {
   title: 'Ürün Kataloğu (1M)',
   itemLabel: 'ürün',
   baseUrl: '/api/grids/catalog-products',
+  editPermission: 'wms.operator',
   searchPlaceholder: 'SKU, barkod veya ürün adı…',
   tabs: [
     { key: 'all', label: 'Tümü' },

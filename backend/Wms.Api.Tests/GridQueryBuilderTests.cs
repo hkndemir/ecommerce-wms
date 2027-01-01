@@ -121,6 +121,10 @@ public class GridQueryBuilderTests
     [Theory]
     [InlineData("100,50", 100.50)]
     [InlineData("100.50", 100.50)]
+    [InlineData("0.125", 0.125)]
+    [InlineData("1.250", 1250)]
+    [InlineData("12.500", 12500)]
+    [InlineData("-1.250", -1250)]
     [InlineData("1.250,50", 1250.50)]
     [InlineData("1,250.50", 1250.50)]
     [InlineData("1.000.000", 1000000)]
@@ -156,6 +160,31 @@ public class GridQueryBuilderTests
         Assert.Equal("unit_price <= @p0", built.Where);
         Assert.Single(built.Params);
         Assert.Equal(100.50m, built.Params[0].Value);
+    }
+
+    [Fact]
+    public void NumberFilter_BindsNativeIntForIntegerColumnsAndHandlesFractionalBounds()
+    {
+        var gt = _qb.BuildWhere(new GridQuery { Filters = [new FilterSpec { Field = "quantity", Op = "gt", Value = "999" }] });
+        Assert.Equal("quantity > @p0", gt.Where);
+        Assert.IsType<int>(gt.Params[0].Value);
+        Assert.Equal(999, gt.Params[0].Value);
+
+        // Fractional boundary on integer column stays native int without numeric cast
+        var gteFrac = _qb.BuildWhere(new GridQuery { Filters = [new FilterSpec { Field = "quantity", Op = "gte", Value = "2,5" }] });
+        Assert.Equal("quantity >= @p0", gteFrac.Where);
+        Assert.IsType<int>(gteFrac.Params[0].Value);
+        Assert.Equal(3, gteFrac.Params[0].Value);
+
+        var eqFrac = _qb.BuildWhere(new GridQuery { Filters = [new FilterSpec { Field = "quantity", Op = "eq", Value = "2,5" }] });
+        Assert.Equal("FALSE", eqFrac.Where);
+        Assert.Empty(eqFrac.Params);
+
+        var betweenFrac = _qb.BuildWhere(new GridQuery { Filters = [new FilterSpec { Field = "quantity", Op = "between", Value = "2,5", Value2 = "5,5" }] });
+        Assert.Equal("quantity BETWEEN @p0 AND @p1", betweenFrac.Where);
+        Assert.IsType<int>(betweenFrac.Params[0].Value);
+        Assert.Equal(3, betweenFrac.Params[0].Value);
+        Assert.Equal(5, betweenFrac.Params[1].Value);
     }
 
     [Fact]
@@ -215,6 +244,19 @@ public class GridQueryBuilderTests
 
         // Expired token must be rejected
         Assert.Null(svc.ValidateToken(token, DateTimeOffset.UtcNow.AddHours(2)));
+    }
+
+    [Fact]
+    public void ResolveSigningKey_RefusesMissingKeyOutsideDevelopment()
+    {
+        Assert.Throws<InvalidOperationException>(() => GridTokenService.ResolveSigningKey(null, isDevelopment: false));
+        Assert.Throws<InvalidOperationException>(() => GridTokenService.ResolveSigningKey("   ", isDevelopment: false));
+        Assert.Throws<InvalidOperationException>(() => GridTokenService.ResolveSigningKey("too-short", isDevelopment: false));
+
+        Assert.Equal(GridTokenService.DevFallbackSigningKey, GridTokenService.ResolveSigningKey(null, isDevelopment: true));
+
+        var prodKey = "prod-signing-key-with-at-least-32-characters-1234";
+        Assert.Equal(prodKey, GridTokenService.ResolveSigningKey(prodKey, isDevelopment: false));
     }
 
     [Fact]
@@ -305,5 +347,23 @@ public class GridQueryBuilderTests
         Assert.Contains("WITH _ids AS (SELECT id, row_number() OVER () AS _rn", sqlRev);
         Assert.Contains("LIMIT 50 OFFSET 0", sqlRev);
         Assert.Contains("ORDER BY _p._rn DESC", sqlRev);
+    }
+
+    [Theory]
+    [InlineData(1, 1, 1)]
+    [InlineData(42, 3, 5)]
+    [InlineData(999999, 5, 8)]
+    [InlineData(10, 0, 0)]
+    public void BuildOrderDetailItems_MatchesExactLineCountAndTotalQuantity(long orderId, int lineCount, int totalQty)
+    {
+        var items = OrderGrid.BuildOrderDetailItems(orderId, lineCount, totalQty);
+        Assert.Equal(lineCount, items.Count);
+        Assert.Equal(totalQty, items.Sum(x => x.Quantity));
+        Assert.All(items, x =>
+        {
+            Assert.False(string.IsNullOrWhiteSpace(x.Sku));
+            Assert.False(string.IsNullOrWhiteSpace(x.ProductName));
+            Assert.True(x.Quantity >= 1);
+        });
     }
 }

@@ -33,12 +33,15 @@ const inputCls = 'h-6 w-full min-w-0 rounded-(--grid-control-radius) border bord
 
 const POPOVER_W = 224; // w-56
 const VIEWPORT_PAD = 8;
+const FOCUSABLE_SEL = 'input:not([disabled]), select:not([disabled]), textarea:not([disabled]), button:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])';
 
 function Popover({ trigger, children, active, compact }: { trigger: (open: boolean) => ReactNode; children: ReactNode; active?: boolean; compact?: boolean }) {
   const [open, setOpen] = useState(false);
   const [pos, setPos] = useState<{ left: number; top: number; maxHeight: number }>({ left: VIEWPORT_PAD, top: 0, maxHeight: 320 });
   const triggerRef = useRef<HTMLDivElement>(null);
+  const btnRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const restoreFocusRef = useRef(false);
 
   const updatePos = useCallback(() => {
     const el = triggerRef.current;
@@ -64,21 +67,62 @@ function Popover({ trigger, children, active, compact }: { trigger: (open: boole
     };
   }, [open, updatePos]);
 
+  // Move focus into the portaled dialog on open and restore it to the trigger button on keyboard close
+  useEffect(() => {
+    if (open) {
+      const dialog = menuRef.current;
+      if (dialog) {
+        const first = dialog.querySelector<HTMLElement>(FOCUSABLE_SEL);
+        (first ?? dialog).focus();
+      }
+      return;
+    }
+    if (restoreFocusRef.current) {
+      restoreFocusRef.current = false;
+      btnRef.current?.focus();
+    }
+  }, [open]);
+
   useEffect(() => {
     if (!open) return;
     const h = (e: MouseEvent) => {
       const target = e.target as Node;
-      if (!triggerRef.current?.contains(target) && !menuRef.current?.contains(target)) setOpen(false);
+      if (!triggerRef.current?.contains(target) && !menuRef.current?.contains(target)) {
+        restoreFocusRef.current = false;
+        setOpen(false);
+      }
     };
-    const k = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false); };
+    const k = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        restoreFocusRef.current = true;
+        setOpen(false);
+      }
+    };
     document.addEventListener('mousedown', h);
     document.addEventListener('keydown', k);
     return () => { document.removeEventListener('mousedown', h); document.removeEventListener('keydown', k); };
   }, [open]);
 
+  const handleDialogKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key !== 'Tab' || !menuRef.current) return;
+    const focusables = Array.from(menuRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SEL));
+    if (focusables.length === 0) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (e.shiftKey && (document.activeElement === first || document.activeElement === menuRef.current)) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  };
+
   return (
     <div ref={triggerRef} className={`relative min-w-0 ${compact ? 'w-5 shrink-0' : 'flex-1'}`}>
-      <button type="button" aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen((o) => !o)}
+      <button ref={btnRef} type="button" aria-haspopup="dialog" aria-expanded={open}
+        onClick={() => { restoreFocusRef.current = true; setOpen((o) => !o); }}
         className={`flex h-6 w-full items-center justify-between gap-1 rounded-(--grid-control-radius) border ${compact ? 'px-0.5' : 'px-1.5'} text-left text-xs text-(--grid-text) ${active ? 'border-(--grid-accent) bg-(--grid-filter-active)' : 'border-(--grid-border) bg-(--grid-surface)'}`}>
         {trigger(open)}
         <ChevronDown className="h-3 w-3 shrink-0 text-(--grid-text-muted)" />
@@ -87,8 +131,10 @@ function Popover({ trigger, children, active, compact }: { trigger: (open: boole
         <div
           ref={menuRef}
           role="dialog"
+          tabIndex={-1}
+          onKeyDown={handleDialogKeyDown}
           style={{ position: 'fixed', left: pos.left, top: pos.top, width: POPOVER_W, maxHeight: pos.maxHeight }}
-          className="z-50 overflow-auto rounded-(--grid-radius) border border-(--grid-border) bg-(--grid-surface) p-2 text-xs text-(--grid-text) shadow-lg"
+          className="z-50 overflow-auto rounded-(--grid-radius) border border-(--grid-border) bg-(--grid-surface) p-2 text-xs text-(--grid-text) shadow-lg focus:outline-none"
         >
           {children}
         </div>,

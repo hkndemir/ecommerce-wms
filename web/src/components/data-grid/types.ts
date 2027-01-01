@@ -41,6 +41,7 @@ export interface ColumnConfig {
   defaultVisible?: boolean;      // Default true
   options?: Option[];            // Choices for list columns
   lookup?: { url: string };      // Remote search endpoint for lookup columns: GET url?q=...
+  editPermission?: string;       // Role required for inline cell editing (checkbox/dropdown)
   emphasis?: (row: Row) => 'danger' | 'warn' | undefined; // Conditional cell emphasis
 }
 
@@ -92,6 +93,20 @@ export type Selection = { mode: 'ids'; ids: Set<number> } | { mode: 'all'; exclu
 
 export interface TabConfig { key: string; label: string }
 
+/** Optional per-row expandable detail panel configuration. Omit to hide row expansion on a screen. */
+export interface RowDetailConfig<T = unknown> {
+  /** Endpoint returning the row's detail payload (called only when expanded; canceled on collapse). */
+  url?: (row: Row) => string;
+  /** Optional custom async loader (receives AbortSignal and current authToken); overrides `url` if provided. */
+  load?: (row: Row, ctx: { signal: AbortSignal; authToken?: string }) => Promise<T>;
+  /** React component rendering the loaded detail content below the row. */
+  render: (ctx: { row: Row; data: T }) => ReactNode;
+  /** Predicate returning true when the loaded detail has no items to show. */
+  isEmpty?: (data: T) => boolean;
+  /** Message displayed when `isEmpty` is true (defaults to 'Detay kaydı yok.'). */
+  emptyText?: string;
+}
+
 export interface GridConfig {
   screenKey: string;
   title?: string;
@@ -100,6 +115,8 @@ export interface GridConfig {
   columns: ColumnConfig[];
   tabs?: TabConfig[];
   menu?: MenuItem[];
+  editPermission?: string;       // Default role required for inline cell editing on this screen
+  detail?: RowDetailConfig;      // Optional master-detail row expansion
   onUpload?: () => void;         // External hook for footer 'Veri yükle' button; opens built-in modal if omitted
   searchPlaceholder?: string;
   defaultSort?: { id: string; dir: 'asc' | 'desc' }[];

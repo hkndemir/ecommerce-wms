@@ -13,8 +13,9 @@ var connStr = builder.Configuration.GetConnectionString("DefaultConnection")
 var gridDs = NpgsqlDataSource.Create(connStr);
 builder.Services.AddSingleton(gridDs);
 
-var signingKey = builder.Configuration["Auth:SigningKey"]
-    ?? "wms-dev-signing-key-change-in-production-32bytes-minimum-2026!";
+var signingKey = GridTokenService.ResolveSigningKey(
+    builder.Configuration["Auth:SigningKey"],
+    builder.Environment.IsDevelopment());
 var tokenService = new GridTokenService(signingKey);
 builder.Services.AddSingleton(tokenService);
 

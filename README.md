@@ -23,12 +23,12 @@ All data operations (paging, multi-column sorting, global search, per-column fil
 
 - **Server-Side Data Engine (1M+ rows):** Only the active page (10, 25, 50, or 100 rows; >100 rejected by server) is transferred to the browser.
 - **Deterministic Multi-Column Sorting:** Click toggles `asc -> desc -> none`; `Shift + Click` enables multi-column sort. Every query appends a unique ID tie-breaker (`id DESC`) so rows are never duplicated or skipped across pages.
-- **Turkish Locale Accuracy:** Case-insensitive search handles `İ/i` and `I/ı` accurately via a custom immutable `tr_lower()` function backed by `pg_trgm` GIN indexes; sorting uses PostgreSQL ICU collation (`tr-TR`) for both text and list columns, and numeric filters strictly parse Turkish decimal commas (`100,50` / `1.250,50`) and dot decimals (`100.50`).
+- **Turkish Locale Accuracy:** Case-insensitive search handles `İ/i` and `I/ı` accurately via a custom immutable `tr_lower()` function backed by `pg_trgm` GIN indexes; sorting uses PostgreSQL ICU collation (`tr-TR`) for both text and list columns; numeric filters strictly parse Turkish decimal commas (`100,50`, `1.250,50`), dotted thousands (`1.250`, `1.000.000`), and dot decimals (`100.50`, `0.125`), binding native `int4` parameters on integer columns.
 - **Deep Pagination & Index Alignment:** All `DESC` indexes match `DESC NULLS LAST, id DESC` (default load ~2 ms p95). Deep offsets (`>= 5,000`) use a `REPEATABLE READ` snapshot with inverse-order flip-sort + deferred join, keeping last-page jumps across all columns well under 1 s.
-- **Typed Column Filters:** Text (`contains`, `notContains`, `equals`, `startsWith`, `endsWith`, `empty`, `notEmpty`), Number (`=`, `≠`, `>`, `≥`, `<`, `≤`, `between`, `empty`, `notEmpty`), Date/DateTime (`today`, `yesterday`, `last7`, `last30`, `thisMonth`, `before`, `after`, `between`, `empty`, `notEmpty` — waits for required inputs before querying), List (multi-select + exclude), Boolean (`all`, `yes`, `no`), and remote server-side Lookup. Filter popovers portal to `document.body` with viewport edge clamping.
+- **Typed Column Filters:** Text (`contains`, `notContains`, `equals`, `startsWith`, `endsWith`, `empty`, `notEmpty`), Number (`=`, `≠`, `>`, `≥`, `<`, `≤`, `between`, `empty`, `notEmpty`), Date/DateTime (`today`, `yesterday`, `last7`, `last30`, `thisMonth`, `before`, `after`, `between`, `empty`, `notEmpty` — waits for required inputs before querying), List (multi-select + exclude), Boolean (`all`, `yes`, `no`), and remote server-side Lookup. Filter popovers portal to `document.body` with viewport edge clamping and accessible keyboard focus management.
 - **Race-Condition & Latency Safety:** Global search debounces (~300 ms), stale requests are canceled via `AbortController`, and `COUNT(*)` runs in parallel so rows render without blocking.
-- **Rich Cell Renderers & Inline Editing:** Built-in types (`text`, `number`, `date`, `datetime`, `link`, `badge`, `checkbox`, `dropdown`, `button`, `icon`, `progress`, `twoLine`) plus `custom` for mounting any external React component. Inline controls do not trigger row selection, persist via `PATCH`, and automatically roll back on failure. All text is rendered as React text nodes (XSS-safe). Full WAI-ARIA arrow-key, `Home`/`End`, `Space`, and `Enter` keyboard navigation is built in, with 34 `--grid-*` CSS theme tokens.
-- **Server-Verified Auth (HS256 JWT) & Scalable Bulk Actions:** Identity and roles are enforced exclusively on the server via HMAC-SHA256 signed Bearer tokens (`POST /api/auth/login`, `GET /api/auth/me`) across all read, layout, export, patch, and bulk endpoints (`401`/`403`); spoofable `X-Roles`/`X-User` headers are ignored. Bulk actions support form inputs (`BulkRequest.Values` + parameterized binding), cross-page `MenuContext`, `expectedCount` verification (`409`), client retry key reuse + server `pg_advisory_xact_lock` idempotency, and 50,000-row PK keyset batching (`CommandTimeout = 300s`).
+- **Rich Cell Renderers, Inline Editing & Row Expansion:** Built-in types (`text`, `number`, `date`, `datetime`, `link`, `badge`, `checkbox`, `dropdown`, `button`, `icon`, `progress`, `twoLine`) plus `custom` for mounting any external React component. Inline controls respect `editPermission` (disabled for read-only viewers), preserve emphasis colors (`text-inherit`), do not trigger row selection, persist via `PATCH`, and automatically roll back on failure. Optional per-row expandable detail panels (`GridConfig.detail`) load lazily per row with `AbortController` cancellation, sticky viewport-wide layout, isolated loading/empty/error states, and zero impact on selection, layout persistence, or CSV export. Full WAI-ARIA arrow-key, `Home`/`End`, `Space`, and `Enter` keyboard navigation is built in, with 38 `--grid-*` CSS theme tokens.
+- **Server-Verified Auth (HS256 JWT) & Scalable Bulk Actions:** Identity and roles are enforced exclusively on the server via HMAC-SHA256 signed Bearer tokens (`POST /api/auth/login`, `GET /api/auth/me`) across all read, detail, layout, export, patch, and bulk endpoints (`401`/`403`); spoofable `X-Roles`/`X-User` headers are ignored, and `Auth:SigningKey` is mandatory outside `Development`. Bulk actions support form inputs (`BulkRequest.Values` + parameterized binding), cross-page `MenuContext`, `expectedCount` verification (`409`), retry key retention across network/`4xx`/`5xx` failures + server `pg_advisory_xact_lock` idempotency, and 50,000-row PK keyset batching (`CommandTimeout = 300s`).
 - **Column Management & Persisted User Layouts:** Drag-and-drop column reordering (`arrayMove`), column resizing, show/hide panel, left sticky pinning, and per-user/per-screen server persistence (`GET/PUT/DELETE /layout`) with *"Reset to default"*. Newly added columns are appended safely; removed columns are ignored.
 - **Streaming CSV Export:** Exports either selected rows or all matching filtered rows in the visible column order and active sort order with `Europe/Istanbul` timestamps matching the grid display. Streams directly from PostgreSQL without buffering 1M rows in memory, supports cancellation, emits UTF-8 BOM + `;` delimiter for Excel Turkish compatibility, and neutralizes formula injection (`=`, `+`, `-`, `@`).
 - **Two Configuration-Driven Demo Screens:**
@@ -46,15 +46,16 @@ ecommerce-wms/
 │   ├── Wms.Api/
 │   │   ├── Program.cs                  # API host, NpgsqlDataSource, CORS, OpenAPI/Scalar
 │   │   └── Grid/
+│   │       ├── GridAuth.cs             # HS256 JWT issuer/verifier & 401/403 RBAC helpers
 │   │       ├── GridModels.cs           # Allowlisted GridDefinition, column & query contracts
-│   │       ├── GridQueryBuilder.cs     # Parameterized SQL builder, Turkish collation/search
-│   │       ├── GridEndpoints.cs        # POST /query, /count, /tab-counts
-│   │       ├── BulkEndpoints.cs        # POST /bulk/{action} (idempotency, roles, 409 check)
-│   │       ├── LayoutAndExport.cs      # GET/PUT/DELETE /layout, POST /export (streaming CSV)
-│   │       ├── OrderGrid.cs            # Orders demo definition + customer lookup + cell PATCH
+│   │       ├── GridQueryBuilder.cs     # Parameterized SQL builder, Turkish collation/search, native int4 filters
+│   │       ├── GridEndpoints.cs        # POST /query (deep flip-sort), /count, /tab-counts
+│   │       ├── BulkEndpoints.cs        # POST /bulk/{action} (idempotency, 50k keyset batching, form values, 409)
+│   │       ├── LayoutAndExport.cs      # GET/PUT/DELETE /layout, POST /export (streaming CSV, Europe/Istanbul)
+│   │       ├── OrderGrid.cs            # Orders demo definition + detail + customer lookup + cell PATCH
 │   │       └── ProductGrid.cs          # Second demo screen (Product Catalog) definition
 │   └── Wms.Api.Tests/
-│       └── GridQueryBuilderTests.cs    # xUnit unit tests (12 tests)
+│       └── GridQueryBuilderTests.cs    # xUnit unit tests (46 tests)
 ├── db/
 │   ├── 001_orders_schema.sql           # pg_trgm, tr_icu collation, tr_lower(), core tables
 │   ├── 002_seed_orders.sql             # 1,000,000 synthetic orders + B-tree & GIN indexes
@@ -78,10 +79,13 @@ ecommerce-wms/
 │       └── screens/
 │           ├── OrdersScreen.tsx        # Demo 1: Orders (config only)
 │           └── ProductCatalogScreen.tsx# Demo 2: Product Catalog (config only)
-├── tests/integration/
-│   ├── test_acceptance.py              # Pagination determinism, deep search, TR search, Demo 2
-│   ├── test_bulk.py                    # Select-all-exclude-3, idempotency, 409, 403, PATCH
-│   └── test_layout_export.py           # Cross-client layout persistence, CSV format & counts
+├── tests/
+│   ├── integration/
+│   │   ├── test_acceptance.py          # Pagination, deep search, TR search/collation, detail, Demo 2
+│   │   ├── test_bulk.py                # Select-all-exclude-3, form bulk, idempotency, 409, 401/403, PATCH
+│   │   └── test_layout_export.py       # Cross-client layout persistence, CSV Istanbul timestamps & counts
+│   └── e2e/
+│       └── run_e2e.mjs                 # Real headless Chrome CDP end-to-end suite (9 tests)
 ├── scripts/
 │   └── perf_p95.py                     # 1M-row repeated p50/p95/max benchmark runner
 ├── docs/
@@ -133,10 +137,10 @@ docker compose up --build
 ## Running Tests & Benchmarks
 
 ```bash
-# Backend unit tests (xUnit — 36 tests)
+# Backend unit tests (xUnit — 46 tests)
 dotnet test backend/Wms.Api.Tests
 
-# Frontend unit, component, XSS & 100x20 render tests (Vitest — 19 tests)
+# Frontend unit, component, XSS & 100x20 render tests (Vitest — 21 tests)
 npm test --prefix web
 
 # Integration & acceptance tests (requires running API on :5050)
@@ -168,6 +172,7 @@ Every grid screen registered via `GridEndpoints.Map`, `LayoutAndExport.Map`, and
 | `PATCH /{id}` | Inline single-cell update restricted to an allowlist of editable columns. Requires `wms.operator`. |
 | `GET / PUT / DELETE /layout` | Load, save, or reset per-user (JWT `sub`) and per-screen layout JSON. Requires `wms.viewer`. |
 | `POST /export` | Streaming UTF-8 BOM `;`-delimited CSV export (`selected` or `filtered`) with `Europe/Istanbul` timestamps. Requires `wms.viewer`. |
+| `GET /{id}/detail` | Lazy server-loaded row detail endpoint (Orders demo: SKU, product name, quantity matching order totals). Requires `wms.viewer`. |
 | `GET /lookups/{name}?q=` | Remote lookup search for lookup-typed columns. Requires `wms.viewer`. |
 
 ---
@@ -180,7 +185,8 @@ Every grid screen registered via `GridEndpoints.Map`, `LayoutAndExport.Map`, and
 | No duplicate or skipped rows across consecutive pages | PASS | `test_acceptance.py` (`ORDER BY ..., id DESC`) |
 | Record on a deep page found via search & filter | PASS | `test_acceptance.py` (page 10,000 → page 1) |
 | Select all, exclude 3 records, change status: exact records updated | PASS | `test_bulk.py` |
-| Saved layout loads identically in another browser/client | PASS | `test_layout_export.py` (server-persisted by `X-User` + `screen_key`) |
+| Saved layout loads identically in another browser/client | PASS | `test_layout_export.py` + `tests/e2e/run_e2e.mjs` (server-persisted by JWT `sub` + `screen_key`) |
 | `"İstanbul"` / `"istanbul"` and `"ISPARTA"` / `"ısparta"` search accuracy | PASS | `test_acceptance.py` (`tr_lower()` + `pg_trgm`) |
 | CSV export matches grid row count without corruption | PASS | `test_layout_export.py` + 1M streaming export test (1.46s, constant RSS) |
-| Second demo screen works without modifying grid component code | PASS | `ProductCatalogScreen.tsx` + `test_acceptance.py` (1M rows) |
+| Second demo screen works without modifying grid component code | PASS | `ProductCatalogScreen.tsx` + `test_acceptance.py` + `run_e2e.mjs` (1M rows, detail disabled by config) |
+| Expandable row detail (lazy server load, isolated errors, keyboard, selection-safe) | PASS | `OrderGrid.cs` (`1.3 ms p95`) + `DataGrid.test.tsx` + `test_acceptance.py` + `run_e2e.mjs` |
